@@ -43,31 +43,35 @@ jobs:
       - name: Lint
         run: ruff check benchmarks tests/test_pybamm.py
       - name: Tests
-        run: python -m pytest -q -n 4 tests/test_pybamm.py
+        run: python -m pytest -q -n 4 --durations=8 tests/test_pybamm.py
+      - name: Table and plot
+        if: always()
+        run: python -m benchmarks.pybamm_dfn pybamm.png
       - name: Explore (temporary)
         if: always()
         run: |
-          cp benchmarks/pybamm_dfn.py new.py; curl -sSfL "https://raw.githubusercontent.com/${{ github.repository }}/53ec93b69cd2553a54464e01d5a1419929630231/benchmarks/pybamm_dfn.py" -o benchmarks/pybamm_dfn.py
-          echo "RED: the new tests on the old mapping"; python -m pytest -q tests/test_pybamm.py -k "mapping" 2>&1 | tail -20 || true
-          cp new.py benchmarks/pybamm_dfn.py
           cat > scan.py <<'P'
           from concurrent.futures import ProcessPoolExecutor
-          from benchmarks.pybamm_dfn import run_lfp, run_pybamm
-          from lfp_model.params import Params
+          import benchmarks.pybamm_dfn as b
+          p = b.CASES["100um_15C"]
           def one(a):
-              f, L, c = a
-              try:
-                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c), 0)
-                  return f"{f.__name__} {L} um {c}C capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
-              except Exception as e:
-                  return f"{f.__name__} {L} um {c}C {type(e).__name__}: {e}"
+              code, r, floor = a
+              b.KAPPA_FLOOR = floor
+              return a, getattr(b, code)(p, r)
           if __name__ == "__main__":
-              jobs = [(f, L, c) for f in (run_lfp, run_pybamm) for L in (24.0, 100.0) for c in (2.0, 5.0, 7.0, 10.0, 15.0)]
+              jobs = [(c, r, 1e-3) for c in ("run_lfp", "run_pybamm") for r in (0, 1, 2, 3)] + [("run_pybamm", 2, 10.0)]
               with ProcessPoolExecutor(4) as x:
-                  print("\n".join(x.map(one, jobs)))
+                  res = dict(x.map(one, jobs))
+              for a, c in res.items():
+                  print("SCAN", a, f"{c.capacity:.6f}")
+              for c in ("run_lfp", "run_pybamm"):
+                  for r in (0, 1, 2):
+                      print("SCAN mesh", c, r, b.compare(res[c, r, 1e-3], res[c, r + 1, 1e-3]))
+              for r in (0, 1, 2, 3):
+                  print("SCAN codes", r, b.compare(res["run_lfp", r, 1e-3], res["run_pybamm", r, 1e-3]))
+              print("SCAN floor", b.compare(res["run_pybamm", 2, 1e-3], res["run_pybamm", 2, 10.0]))
           P
           PYTHONPATH=. python scan.py
-          time python -m benchmarks.pybamm_dfn pybamm.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:

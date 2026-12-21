@@ -10,6 +10,7 @@ import math
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -26,6 +27,18 @@ from lfp_model.params import Params  # noqa: E402
 from lfp_model.simulate import run  # noqa: E402
 
 OPTIONS = {"working electrode": "positive", "particle": "uniform profile"}
+# PyBaMM holds the conductivity constant below 10 mol/m3, a concentration the depleted 100 um cell goes below
+KAPPA_FLOOR = 1.0e-3      # [mol/m3]
+
+
+@contextmanager
+def _kappa_floor(c: float):
+    tol = pybamm.settings.tolerances
+    old, tol["kappa_e__c_e"] = tol["kappa_e__c_e"], c
+    try:
+        yield
+    finally:
+        tol["kappa_e__c_e"] = old
 
 
 def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
@@ -140,7 +153,9 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     n = 2 ** refine
     pv = pybamm_parameters(p)
     pv.update(overrides or {})
-    sim = pybamm.Simulation(pybamm.lithium_ion.DFN(OPTIONS), parameter_values=pv,
+    with _kappa_floor(KAPPA_FLOOR):
+        model = pybamm.lithium_ion.DFN(OPTIONS)
+    sim = pybamm.Simulation(model, parameter_values=pv,
                             var_pts={"x_n": 5, "x_s": 20 * n, "x_p": 78 * n, "r_n": 5, "r_p": 5},
                             solver=pybamm.IDAKLUSolver(rtol=1e-8, atol=1e-8))
     t_max = 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
@@ -168,7 +183,7 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
 
 
 CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
-CASES["100um"] = Params(mode="corrected", L_cath_um=100.0, C_rate=2.0)   # the electrolyte limits the capacity
+CASES["100um_15C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=15.0)     # limited by the electrolyte
 
 
 def _case(name: str):
@@ -190,7 +205,7 @@ def main(plot: str = "pybamm.png") -> None:
     for i, (name, a, b, d, da, db) in enumerate(rows):
         print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "
               f"| {d.max_dc_rel:.1e} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
-        top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, ").replace("um", " µm"))
+        top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, "))
         top.plot(b.equiv[::60], b.voltage[::60], "o", ms=4, mfc="none", color=f"C{i}")
         q = np.linspace(0.02, 0.95, 500) * min(a.capacity, b.capacity)
         low.plot(q, (np.interp(q, b.equiv, b.voltage) - np.interp(q, a.equiv, a.voltage)) * 1e6, color=f"C{i}")

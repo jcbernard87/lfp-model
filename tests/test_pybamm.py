@@ -105,3 +105,40 @@ def test_a_run_that_stops_early_is_an_error(code):
     from benchmarks import pybamm_dfn
     with pytest.raises(RuntimeError, match="did not reach"):
         getattr(pybamm_dfn, code)(Params(mode="corrected", C_rate=2.0), refine=0, t_end=300.0)
+
+
+CASES = ["24um_0.5C", "24um_1C", "24um_2C", "24um_5C", "100um_15C"]
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_agreement(name):
+    """Both codes are converged to 0.1 mV on the plateau, and agree to 0.1 mV and 1e-3 electrons per formula unit."""
+    from benchmarks.pybamm_dfn import CASES as cells
+    from benchmarks.pybamm_dfn import compare, run_lfp, run_pybamm
+    p = cells[name]
+    lfp = [run_lfp(p, r) for r in (1, 2)]
+    pb = [run_pybamm(p, r) for r in (1, 2)]
+    for coarse, fine in (lfp, pb):
+        d = compare(coarse, fine)
+        assert d.max_dv < 1.0e-4 and abs(d.d_capacity) < 1.0e-3, d
+    d = compare(lfp[1], pb[1])
+    assert d.max_dv < 1.0e-4, d
+    assert abs(d.d_capacity) < 1.0e-3, d
+    assert d.max_dc_rel < 1.0e-3, d
+
+
+def test_detects_a_transport_error():
+    """The benchmark sees a defect of D-2's kind: separator transport built with the cathode's porosity."""
+    from benchmarks.pybamm_dfn import CASES as cells
+    from benchmarks.pybamm_dfn import compare, run_lfp, run_pybamm
+    p = cells["24um_1C"]
+    wrong = {"Separator Bruggeman coefficient (electrolyte)": math.log(p.eps / p.tau_sep) / math.log(p.eps_sep)}
+    assert compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=wrong)).max_dv > 1.0e-4
+
+
+def test_thick_cell_is_limited_by_the_electrolyte():
+    """The 100 um case tests transport: it delivers less than 90 % of the 24 um cell's capacity at the same rate."""
+    from benchmarks.pybamm_dfn import CASES as cells
+    from benchmarks.pybamm_dfn import run_lfp
+    p = cells["100um_15C"]
+    assert run_lfp(p, 0).capacity < 0.9 * run_lfp(p.with_(L_cath_um=24.0), 0).capacity
