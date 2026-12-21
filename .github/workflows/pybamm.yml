@@ -44,3 +44,29 @@ jobs:
         run: ruff check benchmarks tests/test_pybamm.py
       - name: Tests
         run: python -m pytest -q -n 4 tests/test_pybamm.py
+      - name: Explore (temporary)
+        if: always()
+        run: |
+          cat > scan.py <<'P'
+          from concurrent.futures import ProcessPoolExecutor
+          from benchmarks.pybamm_dfn import run_lfp, run_pybamm
+          from lfp_model.params import Params
+          def one(a):
+              f, L, c = a
+              try:
+                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c), 0)
+                  return f"{f.__name__} {L} um {c}C capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
+              except Exception as e:
+                  return f"{f.__name__} {L} um {c}C {type(e).__name__}: {e}"
+          if __name__ == "__main__":
+              jobs = [(f, L, c) for f in (run_lfp, run_pybamm) for L in (24.0, 100.0) for c in (0.5, 1.0, 2.0, 3.0)]
+              with ProcessPoolExecutor(4) as x:
+                  print("\n".join(x.map(one, jobs)))
+          P
+          PYTHONPATH=. python scan.py
+          time python -m benchmarks.pybamm_dfn pybamm.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pybamm-plot
+          path: pybamm.png

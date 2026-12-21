@@ -8,6 +8,12 @@ from __future__ import annotations
 
 import math
 import os
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from typing import NamedTuple, Optional
+
+import numpy as np
+from scipy.interpolate import PchipInterpolator
 
 os.environ.setdefault("PYBAMM_DISABLE_TELEMETRY", "true")
 
@@ -17,6 +23,7 @@ from pybamm.parameters.lithium_ion_parameters import U_asymptotes  # noqa: E402
 from lfp_model import kinetics  # noqa: E402
 from lfp_model.logcore import LogKinetics, Transport, logit  # noqa: E402
 from lfp_model.params import Params  # noqa: E402
+from lfp_model.simulate import run  # noqa: E402
 
 OPTIONS = {"working electrode": "positive", "particle": "uniform profile"}
 
@@ -93,3 +100,105 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
         "Initial temperature [K]": T,
     })
     return pv
+
+
+class Curve(NamedTuple):
+    equiv: np.ndarray        # electrons per formula unit passed
+    voltage: np.ndarray      # [V]
+    x_um: np.ndarray         # nodes of the concentration profile, from the foil [um]
+    c_e: np.ndarray          # electrolyte concentration after a quarter of the nominal discharge time [mol/cm3]
+    capacity: float          # electrons per formula unit at V_min
+
+
+class Comparison(NamedTuple):
+    max_dv: float            # largest and mean |dV| from 2 % to 95 % of the smaller capacity [V]
+    mean_dv: float
+    d_capacity: float        # b - a [electrons per formula unit]
+    max_dc_rel: float        # largest |dc|/c_bulk of the concentration profiles
+
+
+def _t_end(p: Params, t_end: Optional[float]) -> float:
+    return 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
+
+
+def run_lfp(p: Params, refine: int, t_end: Optional[float] = None) -> Curve:
+    """lfp-model's discharge to V_min. Each level of `refine` halves the default mesh spacing and the time step."""
+    n = 2 ** refine
+    t_max = _t_end(p, t_end)
+    q = p.with_(sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=t_max, n_steps=math.ceil(t_max * p.C_rate * n / 0.9),
+                write_interval=3.6 / p.C_rate, profile_file="-", profile_vars="c", profile_times=str(900.0 / p.C_rate))
+    r = run(q)
+    if r.exit_reason != "cutoff_low":
+        raise RuntimeError(f"lfp-model did not reach {p.V_min} V at {p.C_rate}C: {r.exit_reason}")
+    a = r.array
+    _, x, vals = r.profiles[0]
+    return Curve(a[:, 2], a[:, 1], x, vals["c"], float(a[-1, 2]))
+
+
+def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides: Optional[dict] = None) -> Curve:
+    """PyBaMM's discharge to V_min, on the same mesh as run_lfp; `overrides` replace parameter values."""
+    n = 2 ** refine
+    pv = pybamm_parameters(p)
+    pv.update(overrides or {})
+    sim = pybamm.Simulation(pybamm.lithium_ion.DFN(OPTIONS), parameter_values=pv,
+                            var_pts={"x_n": 5, "x_s": 20 * n, "x_p": 78 * n, "r_n": 5, "r_p": 5},
+                            solver=pybamm.IDAKLUSolver(rtol=1e-8, atol=1e-8))
+    t_max = _t_end(p, t_end)
+    sol = sim.solve([0.0, t_max], t_interp=np.linspace(0.0, t_max, 2201))
+    if "Minimum voltage" not in str(sol.termination):
+        raise RuntimeError(f"PyBaMM did not reach {p.V_min} V at {p.C_rate}C: {sol.termination}")
+    equiv = 1000.0 * p.i_specific * sol.t / 3600.0 * p.M * 3.6 / p.F
+    mesh = [sim.mesh[d] for d in ("separator", "positive electrode")]
+    x = np.concatenate([m.nodes for m in mesh]) - mesh[0].edges[0]
+    c = sol["Electrolyte concentration [mol.m-3]"].entries
+    k = int(np.argmin(np.abs(sol.t - 900.0 / p.C_rate)))
+    return Curve(equiv, sol["Voltage [V]"].entries, x * 1.0e6, c[:, k] * 1.0e-6, float(equiv[-1]))
+
+
+def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
+    def volts(r, q):
+        keep = np.concatenate([[True], np.diff(r.equiv) > 0])
+        return PchipInterpolator(r.equiv[keep], r.voltage[keep])(q)
+    cap = min(a.capacity, b.capacity)
+    q = np.linspace(0.02 * cap, 0.95 * cap, 1000)
+    dv = np.abs(volts(b, q) - volts(a, q))
+    inside = (b.x_um >= a.x_um[0]) & (b.x_um <= a.x_um[-1])
+    dc = b.c_e[inside] - np.interp(b.x_um[inside], a.x_um, a.c_e)
+    return Comparison(float(dv.max()), float(dv.mean()), b.capacity - a.capacity, float(np.abs(dc).max()) / c_bulk)
+
+
+CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
+CASES["100um"] = Params(mode="corrected", L_cath_um=100.0, C_rate=2.0)   # the electrolyte limits the capacity
+
+
+def _case(name: str):
+    p = CASES[name]
+    lfp, pb = ([run_code(p, r) for r in (1, 2)] for run_code in (run_lfp, run_pybamm))
+    return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(*lfp), compare(*pb)
+
+
+def main(plot: str = "pybamm.png") -> None:
+    """Print the table of docs/validation.md section 7 and write its plot."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        rows = list(pool.map(_case, CASES))
+    print("| Case | Capacity, lfp-model | Difference | Max dV [uV] | Mean dV [uV] | Max dc/c_bulk "
+          "| lfp-model's mesh error [uV] | PyBaMM's [uV] |\n|---|---|---|---|---|---|---|---|")
+    fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), layout="constrained")
+    for i, (name, a, b, d, da, db) in enumerate(rows):
+        print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "
+              f"| {d.max_dc_rel:.1e} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
+        top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, ").replace("um", " µm"))
+        top.plot(b.equiv[::60], b.voltage[::60], "o", ms=4, mfc="none", color=f"C{i}")
+        q = np.linspace(0.02, 0.95, 500) * min(a.capacity, b.capacity)
+        low.plot(q, (np.interp(q, b.equiv, b.voltage) - np.interp(q, a.equiv, a.voltage)) * 1e6, color=f"C{i}")
+    top.set(ylabel="Voltage [V]", title="Lines: lfp-model. Circles: PyBaMM DFN")
+    top.legend()
+    low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
+    fig.savefig(plot, dpi=130)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
