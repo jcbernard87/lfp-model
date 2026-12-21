@@ -74,3 +74,26 @@ def test_mapping_rejects_what_pybamm_cannot_match():
 def test_isothermal_reference_is_physical(mapped):
     p, pv, _ = mapped
     assert math.isclose(pv["Ambient temperature [K]"], p.T, rel_tol=1e-4)
+
+
+def test_compare_measures_a_known_offset():
+    import numpy as np
+
+    from benchmarks.pybamm_dfn import Curve, compare
+    q = np.linspace(0.0, 0.8, 801)
+    x = np.linspace(0.0, 49.0, 50)
+    a = Curve(q, 3.4 - 0.1 * q, x, np.full(50, 1.0e-3), 0.80)
+    b = Curve(q, 3.401 - 0.1 * q, x, np.full(50, 1.01e-3), 0.79)
+    d = compare(a, b)
+    assert d.max_dv == pytest.approx(1.0e-3, rel=1e-9)
+    assert d.mean_dv == pytest.approx(1.0e-3, rel=1e-9)
+    assert d.d_capacity == pytest.approx(-0.01, rel=1e-9)
+    assert d.max_dc_rel == pytest.approx(0.01, rel=1e-9)
+
+
+@pytest.mark.parametrize("code", ["run_lfp", "run_pybamm"])
+def test_a_run_that_stops_early_is_an_error(code):
+    """A discharge that does not reach V_min must not be compared over the shorter range."""
+    from benchmarks import pybamm_dfn
+    with pytest.raises(RuntimeError, match="did not reach"):
+        getattr(pybamm_dfn, code)(Params(mode="corrected", C_rate=2.0), refine=0, t_end=300.0)
