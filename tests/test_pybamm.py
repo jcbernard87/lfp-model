@@ -3,6 +3,7 @@ section 7). Skipped without PyBaMM: pip install -e ".[benchmark,test]"."""
 import math
 import os
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("PYBAMM_DISABLE_TELEMETRY", "true")
@@ -12,6 +13,15 @@ from lfp_model import kinetics  # noqa: E402
 from lfp_model.logcore import logit  # noqa: E402
 from lfp_model.logmodel import LogModel  # noqa: E402
 from lfp_model.params import Params  # noqa: E402
+
+
+Y0, Y1 = pybamm.StateVector(slice(0, 1)), pybamm.StateVector(slice(1, 2))
+
+
+def _in_a_run(pv, symbol, *y):
+    """The value of `symbol` as the solver sees it. PyBaMM smooths powers of the solution but not of constants, so
+    constants would hide a wrong exchange current."""
+    return pv.process_symbol(symbol).evaluate(y=np.array(y)[:, None]).item()
 
 
 @pytest.fixture(scope="module")
@@ -33,8 +43,7 @@ def test_mapping_ocp(mapped, theta):
 @pytest.mark.parametrize("c", [0.1e-3, 1.0e-3, 2.0e-3])
 def test_mapping_exchange_current(mapped, theta, c):
     p, pv, lp = mapped
-    cs = pybamm.Scalar(theta) * lp.p.prim.c_max
-    got = pv.evaluate(lp.p.prim.j0(pybamm.Scalar(c * 1.0e6), cs, lp.T_ref))
+    got = _in_a_run(pv, lp.p.prim.j0(Y0, Y1 * lp.p.prim.c_max, lp.T_ref), c * 1.0e6, theta)
     want = float(kinetics.exchange_current(p, c, theta * kinetics.cs_max(p)))
     assert got == pytest.approx(want * 1.0e4, rel=1e-12)
 
@@ -44,7 +53,7 @@ def test_mapping_foil_and_electrolyte(mapped, c):
     """The foil's exchange current, the conductivity and the diffusion potential of a dilute binary salt."""
     p, pv, lp = mapped
     ce = pybamm.Scalar(c * 1.0e6)
-    j0 = pv.evaluate(lp.j0_Li_metal(ce, pybamm.Scalar(1.0), lp.T_ref))
+    j0 = _in_a_run(pv, lp.j0_Li_metal(Y0, pybamm.Scalar(1.0), lp.T_ref), c * 1.0e6, 0.0)
     assert j0 == pytest.approx(float(kinetics.li_exchange_current(p, c)) * 1.0e4, rel=1e-12)
     tr = LogModel(p).tr
     kappa = p.F ** 2 * c * (tr.Dp + tr.Dm) / (p.R * p.T) + p.kappa_bg
@@ -59,7 +68,8 @@ def test_mapping_scales(mapped):
     assert pv.evaluate(lp.R * lp.T_ref / lp.F) == pytest.approx(p.R * p.T / p.F, rel=1e-12)
     assert pv.evaluate(lp.p.prim.c_max * lp.F) == pytest.approx(kinetics.cs_max(p) * p.F * 1.0e6, rel=1e-12)
     assert pv["Current function [A]"] == pytest.approx(p.i_app * 1.0e4, rel=1e-12)
-    assert pv.evaluate(lp.s.epsilon_init ** lp.s.b_e) == pytest.approx(p.eps_sep / p.tau_sep, rel=1e-12)
+    assert pv["Separator porosity"] ** pv["Separator Bruggeman coefficient (electrolyte)"] == pytest.approx(
+        p.eps_sep / p.tau_sep, rel=1e-12)
     assert p.eps ** pv["Positive electrode Bruggeman coefficient (electrolyte)"] == pytest.approx(
         p.eps / p.tortuosity, rel=1e-12)
 
@@ -77,8 +87,6 @@ def test_isothermal_reference_is_physical(mapped):
 
 
 def test_compare_measures_a_known_offset():
-    import numpy as np
-
     from benchmarks.pybamm_dfn import Curve, compare
     q = np.linspace(0.0, 0.8, 801)
     x = np.linspace(0.0, 49.0, 50)

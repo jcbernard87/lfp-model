@@ -47,6 +47,9 @@ jobs:
       - name: Explore (temporary)
         if: always()
         run: |
+          cp benchmarks/pybamm_dfn.py new.py; curl -sSfL "https://raw.githubusercontent.com/${{ github.repository }}/53ec93b69cd2553a54464e01d5a1419929630231/benchmarks/pybamm_dfn.py" -o benchmarks/pybamm_dfn.py
+          echo "RED: the new tests on the old mapping"; python -m pytest -q tests/test_pybamm.py -k "mapping" 2>&1 | tail -20 || true
+          cp new.py benchmarks/pybamm_dfn.py
           cat > scan.py <<'P'
           from concurrent.futures import ProcessPoolExecutor
           from benchmarks.pybamm_dfn import run_lfp, run_pybamm
@@ -59,7 +62,7 @@ jobs:
               except Exception as e:
                   return f"{f.__name__} {L} um {c}C {type(e).__name__}: {e}"
           if __name__ == "__main__":
-              jobs = [(f, L, c) for f in (run_lfp, run_pybamm) for L in (24.0, 100.0) for c in (0.5, 1.0, 2.0, 3.0)]
+              jobs = [(f, L, c) for f in (run_lfp, run_pybamm) for L in (24.0, 100.0) for c in (2.0, 5.0, 7.0, 10.0, 15.0)]
               with ProcessPoolExecutor(4) as x:
                   print("\n".join(x.map(one, jobs)))
           P

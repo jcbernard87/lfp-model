@@ -50,12 +50,16 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
         tail = rtf * (pybamm.log(1 + pybamm.exp(s_e - s)) - pybamm.log(1 + pybamm.exp(s + s_e)))
         return fit + tail - U_asymptotes(sto)                # PyBaMM adds its own end terms: take them out
 
+    # PyBaMM replaces powers of the solution by a form smoothed below 1e-3, so the square roots are written with exp
+    def root(x):
+        return pybamm.exp(0.5 * pybamm.log(x))
+
     def j0(c_e, c_s_surf, c_s_max, T):
         th = c_s_surf / c_s_max
-        return 1.0e4 * p.F * p.k_rxn * cs_max * (c_e * 1.0e-6 * th * (1 - th)) ** 0.5
+        return 1.0e4 * p.F * p.k_rxn * cs_max * root(c_e * 1.0e-6 * th * (1 - th))
 
     def j0_li(c_e, c_Li, T):
-        return 1.0e4 * p.F * p.k_Li * (c_e * 1.0e-6 * p.c_Li_ref) ** 0.5
+        return 1.0e4 * p.F * p.k_Li * root(c_e * 1.0e-6 * p.c_Li_ref)
 
     def kappa(c_e, T):
         return 100.0 * (p.F ** 2 * c_e * 1.0e-6 * (tr.Dp + tr.Dm) / (p.R * p.T) + p.kappa_bg)
@@ -117,17 +121,13 @@ class Comparison(NamedTuple):
     max_dc_rel: float        # largest |dc|/c_bulk of the concentration profiles
 
 
-def _t_end(p: Params, t_end: Optional[float]) -> float:
-    return 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
-
-
 def run_lfp(p: Params, refine: int, t_end: Optional[float] = None) -> Curve:
     """lfp-model's discharge to V_min. Each level of `refine` halves the default mesh spacing and the time step."""
     n = 2 ** refine
-    t_max = _t_end(p, t_end)
-    q = p.with_(sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=t_max, n_steps=math.ceil(t_max * p.C_rate * n / 0.9),
+    dt = 0.9 / (p.C_rate * n)
+    q = p.with_(sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=40000 * n * dt, n_steps=40000 * n,
                 write_interval=3.6 / p.C_rate, profile_file="-", profile_vars="c", profile_times=str(900.0 / p.C_rate))
-    r = run(q)
+    r = run(q, max_steps=None if t_end is None else math.ceil(t_end / dt))
     if r.exit_reason != "cutoff_low":
         raise RuntimeError(f"lfp-model did not reach {p.V_min} V at {p.C_rate}C: {r.exit_reason}")
     a = r.array
@@ -143,7 +143,7 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     sim = pybamm.Simulation(pybamm.lithium_ion.DFN(OPTIONS), parameter_values=pv,
                             var_pts={"x_n": 5, "x_s": 20 * n, "x_p": 78 * n, "r_n": 5, "r_p": 5},
                             solver=pybamm.IDAKLUSolver(rtol=1e-8, atol=1e-8))
-    t_max = _t_end(p, t_end)
+    t_max = 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
     sol = sim.solve([0.0, t_max], t_interp=np.linspace(0.0, t_max, 2201))
     if "Minimum voltage" not in str(sol.termination):
         raise RuntimeError(f"PyBaMM did not reach {p.V_min} V at {p.C_rate}C: {sol.termination}")
