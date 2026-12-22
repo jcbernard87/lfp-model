@@ -1,4 +1,5 @@
 """Concentrated-solution electrolyte from a table (electrolyte_file; docs/model.md section 14)."""
+import subprocess
 import warnings
 from pathlib import Path
 
@@ -258,3 +259,75 @@ def test_warns_above_the_table():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         run(corrected(C_rate=1.0, electrolyte_file=CHEN), max_steps=60)
+
+
+# ------------------------------------------------------------------ Fortran and C++
+
+def _tokens(path):
+    return [ln.split() for ln in path.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("model,path,kw", [
+    ("uniform", VALOEN, {}), ("uniform", CHEN, {}), ("crystal", VALOEN, {}), ("agglomerate", VALOEN, {}),
+    ("uniform", CHEN, dict(C_rate=10.0, L_cath_um=100.0, t_max=400.0, n_steps=4000, write_interval=3.6, steps=None)),
+], ids=["uniform-valoen", "uniform-chen", "crystal", "agglomerate", "exhausted"])
+@pytest.mark.filterwarnings("ignore:the electrolyte concentration")
+def test_native_programs_agree(fortran_exe, cpp_exe, run_native, tmp_path, model, path, kw):
+    """The Fortran and C++ programs write the same files (Li_Nernst, token 9, to round-off) and Python agrees to the
+    printed precision."""
+    kw = {**dict(mode="corrected", particle_model=model, nj=41, sep_node=12, electrolyte_file=path, C_rate=2.0,
+                 steps="cc C=2 Vmin=2.5; rest t=300; cc C=-2 t=600"), **kw}
+    if kw["steps"] is None:
+        del kw["steps"]
+    f, c = (_tokens(run_native(exe, name=n, **kw)) for exe, n in ((fortran_exe, "f.txt"), (cpp_exe, "c.txt")))
+    assert len(f) == len(c) and [r[:9] + r[10:] for r in f] == [r[:9] + r[10:] for r in c]
+    py = tmp_path / "p.txt"
+    run(Params(**kw)).write(py)
+    q = _tokens(py)
+    assert len(q) == len(f)
+    fa, qa = (np.array([[float(x) for x in r[1:]] for r in rows[2:]]) for rows in (f, q))
+    np.testing.assert_allclose(fa[:, :3], qa[:, :3], rtol=0, atol=1.1e-5)
+    np.testing.assert_allclose(fa[:, 3:], qa[:, 3:], rtol=2e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("which", ["fortran", "cpp"])
+def test_native_programs_reject_bad_tables(fortran_exe, cpp_exe, tmp_path, which):
+    """The same message as Python, for every bad table, a missing one and faithful mode."""
+    exe = fortran_exe if which == "fortran" else cpp_exe
+    cases = [("corrected", text, "bad.dat", msg) for text, msg in BAD]
+    cases += [("corrected", BAD[0][0], "none.dat", "cannot read electrolyte_file none.dat"),
+              ("faithful", BAD[0][0], "bad.dat", "electrolyte_file needs mode='corrected'")]
+    for mode, text, name, msg in cases:
+        (tmp_path / "bad.dat").write_text("# comment\n\n! comment\n" + text)
+        (tmp_path / "in.nml").write_text(f"&electrolyte\n  electrolyte_file = '{name}'\n/\n"
+                                         f"&numerics\n  mode = '{mode}'\n/\n")
+        r = subprocess.run([str(exe), "in.nml"], cwd=tmp_path, capture_output=True, text=True)
+        assert r.returncode != 0 and msg in r.stderr, (msg, r.returncode, r.stderr)
+
+
+@pytest.mark.parametrize("which", ["fortran", "cpp"])
+def test_native_programs_warn_above_the_table(fortran_exe, cpp_exe, tmp_path, which):
+    exe = fortran_exe if which == "fortran" else cpp_exe
+    rows = [(1e-4, 1e-6, 1e-3, 0.3, 1.0), (1.001e-3, 1e-6, 1e-2, 0.3, 1.0)]
+    write_table(tmp_path / "low.dat", rows)
+    for steps, warned in (("cc C=2 t=60", True), ("rest t=60", False)):
+        (tmp_path / "in.nml").write_text(f"&electrolyte\n  electrolyte_file = 'low.dat'\n/\n&numerics\n"
+                                         f"  mode = 'corrected'\n/\n&protocol\n  steps = '{steps}'\n/\n")
+        r = subprocess.run([str(exe), "in.nml"], cwd=tmp_path, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert ("above the last row of low.dat (1.001E-03)" in r.stderr) == warned, r.stderr
+
+
+def test_crlf_and_tabs_are_read(fortran_exe, cpp_exe, tmp_path):
+    """A table saved on Windows, or separated by tabs, is the same table."""
+    text = "# c\n1e-4 1e-6 1e-3 0.3 1.0\n3e-3 2e-6 1e-2 0.4 1.5\n"
+    (tmp_path / "in.nml").write_text("&electrolyte\n  electrolyte_file = 't.dat'\n/\n"
+                                     "&numerics\n  mode = 'corrected'\n/\n"
+                                     "&protocol\n  steps = 'cc C=2 t=30'\n/\n&output\n  file = 'o.txt'\n/\n")
+    for exe in (fortran_exe, cpp_exe):
+        out = []
+        for data in (text, text.replace("\n", "\r\n"), text.replace(" ", "\t")):
+            (tmp_path / "t.dat").write_bytes(data.encode())
+            subprocess.run([str(exe), "in.nml"], cwd=tmp_path, check=True, capture_output=True)
+            out.append((tmp_path / "o.txt").read_bytes())
+        assert out[0] == out[1] == out[2], exe
