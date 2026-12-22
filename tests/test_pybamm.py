@@ -107,12 +107,18 @@ def test_a_run_that_stops_early_is_an_error(code):
         getattr(pybamm_dfn, code)(Params(mode="corrected", C_rate=2.0), refine=0, t_end=300.0)
 
 
-CASES = ["24um_0.5C", "24um_1C", "24um_2C", "24um_5C", "100um_15C"]
+# Largest voltage difference allowed between the codes [V]
+MAX_DV = {"24um_0.5C": 5.0e-6, "24um_1C": 5.0e-6, "24um_2C": 5.0e-6, "24um_5C": 5.0e-6, "100um_15C": 1.0e-4}
 
 
-@pytest.mark.parametrize("name", CASES)
+def test_every_case_is_tested():
+    from benchmarks.pybamm_dfn import CASES
+    assert set(CASES) == set(MAX_DV)
+
+
+@pytest.mark.parametrize("name", MAX_DV)
 def test_agreement(name):
-    """Both codes are converged to 0.1 mV on the plateau, and agree to 0.1 mV and 1e-3 electrons per formula unit."""
+    """Both codes are converged to 0.1 mV on the plateau, and agree to MAX_DV and 1e-3 electrons per formula unit."""
     from benchmarks.pybamm_dfn import CASES as cells
     from benchmarks.pybamm_dfn import LEVELS, compare, run_lfp, run_pybamm
     p = cells[name]
@@ -122,7 +128,7 @@ def test_agreement(name):
         d = compare(coarse, fine)
         assert d.max_dv < 1.0e-4 and abs(d.d_capacity) < 1.0e-3, d
     d = compare(lfp[1], pb[1])
-    assert d.max_dv < 1.0e-4, d
+    assert d.max_dv < MAX_DV[name], d
     assert abs(d.d_capacity) < 1.0e-3, d
     assert d.max_dc_rel < 1.0e-3, d
 

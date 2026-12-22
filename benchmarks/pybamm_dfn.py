@@ -87,7 +87,7 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
         "Contact resistance [Ohm]": 0,
         "Lower voltage cut-off [V]": p.V_min,
         "Upper voltage cut-off [V]": 5.0,
-        # lithium foil: no film (PyBaMM's default half cell has one, about 12 mV at 1C) and no ohmic drop
+        # lithium foil: no film (PyBaMM's default half cell has one, about 6 mV at 1C) and no ohmic drop
         "SEI resistivity [Ohm.m]": 0.0,
         "Negative electrode OCP [V]": 0.0,
         "Negative electrode conductivity [S.m-1]": 1.0e12,
@@ -155,7 +155,11 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     pv.update(overrides or {})
     with _kappa_floor(KAPPA_FLOOR):
         model = pybamm.lithium_ion.DFN(OPTIONS)
-    sim = pybamm.Simulation(model, parameter_values=pv,
+    # By default PyBaMM averages the conductivity arithmetically onto the separator|cathode face, which makes its
+    # voltage first order in the mesh; the harmonic mean is second order
+    methods = {**model.default_spatial_methods,
+               "macroscale": pybamm.FiniteVolume({"harmonic flux coefficients": True})}
+    sim = pybamm.Simulation(model, parameter_values=pv, spatial_methods=methods,
                             var_pts={"x_n": 5, "x_s": 20 * n, "x_p": 78 * n, "r_n": 5, "r_p": 5},
                             solver=pybamm.IDAKLUSolver(rtol=1e-8, atol=1e-8))
     t_max = 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
@@ -201,7 +205,7 @@ def transport_error(p: Params) -> dict:
 def _case(name: str):
     p = CASES[name]
     lfp, pb = ([run_code(p, r) for r in LEVELS[name]] for run_code in (run_lfp, run_pybamm))
-    return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(*lfp), compare(*pb)
+    return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(lfp[0], pb[0]), compare(*lfp), compare(*pb)
 
 
 def main(plot: str = "pybamm.png") -> None:
@@ -212,14 +216,11 @@ def main(plot: str = "pybamm.png") -> None:
     with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
         rows = list(pool.map(_case, CASES))
     print("| Case | Capacity, lfp-model | Difference | Max dV [uV] | Mean dV [uV] | Max dc/c_bulk "
-          "| lfp-model's mesh error [uV] | PyBaMM's [uV] |\n|---|---|---|---|---|---|---|---|")
-    p = CASES["24um_1C"]
-    wrong = compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p)))
-    print(f"\nWith the cathode's porosity in PyBaMM's separator at 1C: max dV {wrong.max_dv * 1e6:.0f} uV")
+          "| Max dV one level coarser [uV] | lfp-model's own change [uV] | PyBaMM's [uV] |\n" + "|---" * 9 + "|")
     fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), sharex=True, layout="constrained")
-    for i, (name, a, b, d, da, db) in enumerate(rows):
+    for i, (name, a, b, d, coarse, da, db) in enumerate(rows):
         print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "
-              f"| {d.max_dc_rel:.1e} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
+              f"| {d.max_dc_rel:.1e} | {coarse.max_dv * 1e6:.1f} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
         top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, "))
         top.plot(b.equiv[60::60], b.voltage[60::60], "o", ms=4, mfc="none", color=f"C{i}")
         q, dv = voltage_difference(a, b)
@@ -228,6 +229,9 @@ def main(plot: str = "pybamm.png") -> None:
     top.legend(loc="lower center", ncols=2)
     low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
     fig.savefig(plot, dpi=130)
+    p = CASES["24um_1C"]
+    wrong = compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p)))
+    print(f"\nWith the cathode's porosity in PyBaMM's separator at 1C: max dV {wrong.max_dv * 1e6:.0f} uV")
 
 
 if __name__ == "__main__":
