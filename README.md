@@ -4,7 +4,7 @@
 
 A one-dimensional model of a LiFePO₄ half cell (lithium foil | separator | porous LiFePO₄ cathode | current collector). It is solved with [bandsolver](https://github.com/jcbernard87/bandsolver), an implementation of Newman's BAND method.
 
-The model uses dilute-solution transport of a binary electrolyte, electronic conduction in the cathode, Butler–Volmer insertion kinetics, and uniform-concentration particles. It is discretized with finite volumes and advanced by backward Euler, with Newton's method at every step. It runs constant-current, constant-voltage and rest protocols, including cycling.
+The model uses dilute-solution transport of a binary electrolyte, electronic conduction in the cathode, Butler–Volmer insertion kinetics, and uniform-concentration particles. The electrolyte can also be a concentrated solution, with measured properties read from a table. It is discretized with finite volumes and advanced by backward Euler, with Newton's method at every step. It runs constant-current, constant-voltage and rest protocols, including cycling.
 
 It comes in three implementations that read the same input file and write the same output:
 
@@ -54,6 +54,14 @@ t_h, volts = r.array[:, 0], r.array[:, 1]
 ## Input
 
 One Fortran-namelist file, [`input/default.nml`](input/default.nml), holds every parameter: geometry, electrolyte, active material, operation, numerics and output. [docs/parameters.md](docs/parameters.md) lists each parameter with its unit and origin. The Fortran program reads the file natively; the C++ and Python implementations parse the same format.
+
+To use measured electrolyte properties (diffusivity, conductivity, transference number and thermodynamic factor against concentration), name a table in the `&electrolyte` group. Two for LiPF₆ are in [`input/electrolytes/`](input/electrolytes); [docs/model.md](docs/model.md) section 14 gives the equations and the format:
+
+```fortran
+&electrolyte
+  electrolyte_file = 'input/electrolytes/LiPF6_EC-EMC_Chen2020.dat'
+/
+```
 
 A cycling protocol goes in a `&protocol` group ([docs/protocol.md](docs/protocol.md)):
 
