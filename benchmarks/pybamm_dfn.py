@@ -184,11 +184,18 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
 
 CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
 CASES["100um_15C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=15.0)     # limited by the electrolyte
+LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
+LEVELS["100um_15C"] = (2, 3)                   # its reaction front needs a finer mesh for 0.1 mV
+
+
+def transport_error(p: Params) -> dict:
+    """PyBaMM values with a defect of D-2's kind: separator transport built with the cathode's porosity."""
+    return {"Separator Bruggeman coefficient (electrolyte)": math.log(p.eps / p.tau_sep) / math.log(p.eps_sep)}
 
 
 def _case(name: str):
     p = CASES[name]
-    lfp, pb = ([run_code(p, r) for r in (1, 2)] for run_code in (run_lfp, run_pybamm))
+    lfp, pb = ([run_code(p, r) for r in LEVELS[name]] for run_code in (run_lfp, run_pybamm))
     return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(*lfp), compare(*pb)
 
 
@@ -201,6 +208,9 @@ def main(plot: str = "pybamm.png") -> None:
         rows = list(pool.map(_case, CASES))
     print("| Case | Capacity, lfp-model | Difference | Max dV [uV] | Mean dV [uV] | Max dc/c_bulk "
           "| lfp-model's mesh error [uV] | PyBaMM's [uV] |\n|---|---|---|---|---|---|---|---|")
+    p = CASES["24um_1C"]
+    wrong = compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p)))
+    print(f"\nWith the cathode's porosity in PyBaMM's separator at 1C: max dV {wrong.max_dv * 1e6:.0f} uV")
     fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), layout="constrained")
     for i, (name, a, b, d, da, db) in enumerate(rows):
         print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "

@@ -47,31 +47,6 @@ jobs:
       - name: Table and plot
         if: always()
         run: python -m benchmarks.pybamm_dfn pybamm.png
-      - name: Explore (temporary)
-        if: always()
-        run: |
-          cat > scan.py <<'P'
-          from concurrent.futures import ProcessPoolExecutor
-          import benchmarks.pybamm_dfn as b
-          p = b.CASES["100um_15C"]
-          def one(a):
-              code, r, floor = a
-              b.KAPPA_FLOOR = floor
-              return a, getattr(b, code)(p, r)
-          if __name__ == "__main__":
-              jobs = [(c, r, 1e-3) for c in ("run_lfp", "run_pybamm") for r in (0, 1, 2, 3)] + [("run_pybamm", 2, 10.0)]
-              with ProcessPoolExecutor(4) as x:
-                  res = dict(x.map(one, jobs))
-              for a, c in res.items():
-                  print("SCAN", a, f"{c.capacity:.6f}")
-              for c in ("run_lfp", "run_pybamm"):
-                  for r in (0, 1, 2):
-                      print("SCAN mesh", c, r, b.compare(res[c, r, 1e-3], res[c, r + 1, 1e-3]))
-              for r in (0, 1, 2, 3):
-                  print("SCAN codes", r, b.compare(res["run_lfp", r, 1e-3], res["run_pybamm", r, 1e-3]))
-              print("SCAN floor", b.compare(res["run_pybamm", 2, 1e-3], res["run_pybamm", 2, 10.0]))
-          P
-          PYTHONPATH=. python scan.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

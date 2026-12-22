@@ -114,10 +114,10 @@ CASES = ["24um_0.5C", "24um_1C", "24um_2C", "24um_5C", "100um_15C"]
 def test_agreement(name):
     """Both codes are converged to 0.1 mV on the plateau, and agree to 0.1 mV and 1e-3 electrons per formula unit."""
     from benchmarks.pybamm_dfn import CASES as cells
-    from benchmarks.pybamm_dfn import compare, run_lfp, run_pybamm
+    from benchmarks.pybamm_dfn import LEVELS, compare, run_lfp, run_pybamm
     p = cells[name]
-    lfp = [run_lfp(p, r) for r in (1, 2)]
-    pb = [run_pybamm(p, r) for r in (1, 2)]
+    lfp = [run_lfp(p, r) for r in LEVELS[name]]
+    pb = [run_pybamm(p, r) for r in LEVELS[name]]
     for coarse, fine in (lfp, pb):
         d = compare(coarse, fine)
         assert d.max_dv < 1.0e-4 and abs(d.d_capacity) < 1.0e-3, d
@@ -130,10 +130,9 @@ def test_agreement(name):
 def test_detects_a_transport_error():
     """The benchmark sees a defect of D-2's kind: separator transport built with the cathode's porosity."""
     from benchmarks.pybamm_dfn import CASES as cells
-    from benchmarks.pybamm_dfn import compare, run_lfp, run_pybamm
+    from benchmarks.pybamm_dfn import compare, run_lfp, run_pybamm, transport_error
     p = cells["24um_1C"]
-    wrong = {"Separator Bruggeman coefficient (electrolyte)": math.log(p.eps / p.tau_sep) / math.log(p.eps_sep)}
-    assert compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=wrong)).max_dv > 1.0e-4
+    assert compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p))).max_dv > 1.0e-4
 
 
 def test_thick_cell_is_limited_by_the_electrolyte():
