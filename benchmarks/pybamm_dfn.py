@@ -226,7 +226,7 @@ def main(plot: str = "pybamm.png") -> None:
         q, dv = voltage_difference(a, b)
         low.plot(q, dv * 1e6, color=f"C{i}")
     top.set(ylabel="Voltage [V]", title="Lines: lfp-model. Circles: PyBaMM DFN")
-    top.legend(loc="lower center", ncols=2)
+    top.legend(loc="center", bbox_to_anchor=(0.45, 0.4), ncols=3)
     low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
     fig.savefig(plot, dpi=130)
     p = CASES["24um_1C"]
