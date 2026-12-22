@@ -10,6 +10,7 @@ on:
     paths:
       - "benchmarks/**"
       - "tests/test_pybamm.py"
+      - "input/electrolytes/**"
       - "python/**"
       - "pyproject.toml"
       - ".github/workflows/pybamm.yml"
@@ -51,4 +52,4 @@ jobs:
         if: always()
         with:
           name: pybamm-plot
-          path: pybamm.png
+          path: pybamm*.png
