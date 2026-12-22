@@ -17,6 +17,10 @@ on:
 
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, table]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -42,14 +46,16 @@ jobs:
           python -m pip install "bandsolver @ git+https://github.com/jcbernard87/bandsolver@v0.1.3"
           python -m pip install -e ".[test,benchmark]" pytest-xdist ruff
       - name: Lint
+        if: matrix.part == 'tests'
         run: ruff check benchmarks tests/test_pybamm.py
       - name: Tests
+        if: matrix.part == 'tests'
         run: python -m pytest -q -n 4 --durations=8 tests/test_pybamm.py
-      - name: Table and plot
-        if: always()
+      - name: Table and plots
+        if: matrix.part == 'table'
         run: python -m benchmarks.pybamm_dfn pybamm.png
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: matrix.part == 'table'
         with:
           name: pybamm-plot
           path: pybamm*.png

@@ -191,6 +191,20 @@ def run_lfp(p: Params, refine: int, t_end: Optional[float] = None) -> Curve:
     return Curve(a[:, 2], a[:, 1], x, vals["c"], float(a[-1, 2]))
 
 
+def _set_exact_foil_flux(model) -> None:
+    """Make the salt entering at the foil exactly (1 - t_plus) i/F.
+
+    PyBaMM sets the gradient there with 1/(tau D) extrapolated to the foil, and multiplies it by the extrapolated
+    tau D. When D depends on c the product is not one, and the salt inventory drifts by up to 0.6 % on coarse meshes.
+    """
+    v, param = model.variables, model.param
+    c, T = v["Electrolyte concentration [mol.m-3]"], v["Cell temperature [K]"]
+    into = pybamm.boundary_value(1 - param.t_plus(c, T), "left") * v["Current collector current density [A.m-2]"]
+    D = pybamm.boundary_value(v["Electrolyte transport efficiency"] * param.D_e(c, T), "left")
+    for key in (c, v["Electrolyte concentration concatenation [mol.m-3]"]):
+        model.boundary_conditions[key]["left"] = (-into / param.F / D, "Neumann")
+
+
 def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides: Optional[dict] = None) -> Curve:
     """PyBaMM's discharge to V_min, on the same mesh as run_lfp; `overrides` replace parameter values."""
     n = 2 ** refine
@@ -198,6 +212,7 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     pv.update(overrides or {})
     with _kappa_floor(KAPPA_FLOOR):
         model = pybamm.lithium_ion.DFN(OPTIONS)
+        _set_exact_foil_flux(model)
     # By default PyBaMM averages the conductivity arithmetically onto the separator|cathode face, which makes its
     # voltage first order in the mesh; the harmonic mean is second order
     methods = {**model.default_spatial_methods,
@@ -209,6 +224,9 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     sol = sim.solve([0.0, t_max], t_interp=np.linspace(0.0, t_max, 2201))
     if "Minimum voltage" not in str(sol.termination):
         raise RuntimeError(f"PyBaMM did not reach {p.V_min} V at {p.C_rate}C: {sol.termination}")
+    salt = sol["Total lithium in electrolyte [mol]"].entries
+    if np.abs(salt / salt[0] - 1.0).max() > 1.0e-6:
+        raise RuntimeError("PyBaMM did not conserve the salt")
     equiv = 1000.0 * p.i_specific * sol.t / 3600.0 * p.M * 3.6 / p.F
     mesh = [sim.mesh[d] for d in ("separator", "positive electrode")]
     x = np.concatenate([m.nodes for m in mesh]) - mesh[0].edges[0]
@@ -241,8 +259,11 @@ CASES["24um_5C_Valoen"] = CASES["24um_5C"].with_(electrolyte_file=VALOEN)
 CASES["24um_5C_Chen"] = CASES["24um_5C"].with_(electrolyte_file=CHEN)
 CASES["100um_4C_Valoen"] = Params(mode="corrected", L_cath_um=100.0, C_rate=4.0, electrolyte_file=VALOEN)
 CASES["100um_10C_Chen"] = Params(mode="corrected", L_cath_um=100.0, C_rate=10.0, electrolyte_file=CHEN)
-LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
-LEVELS["100um_15C"] = LEVELS["100um_10C_Chen"] = (2, 3)     # their reaction fronts need a finer mesh for 0.1 mV
+# the two finest refinements of each case, for lfp-model and for PyBaMM; the finest are compared
+LEVELS = {name: ((1, 2), (1, 2)) for name in CASES}
+LEVELS["100um_15C"] = ((2, 3), (2, 3))         # its reaction front needs a finer mesh for 0.1 mV
+LEVELS["100um_10C_Chen"] = ((2, 3), (3, 4))    # and here PyBaMM's one more
+LEVELS["24um_5C_Chen"] = ((2, 3), (2, 3))      # lfp-model's time step
 
 
 def transport_error(p: Params) -> dict:
@@ -252,7 +273,7 @@ def transport_error(p: Params) -> dict:
 
 def _case(name: str):
     p = CASES[name]
-    lfp, pb = ([run_code(p, r) for r in LEVELS[name]] for run_code in (run_lfp, run_pybamm))
+    lfp, pb = ([run_code(p, r) for r in levels] for run_code, levels in zip((run_lfp, run_pybamm), LEVELS[name]))
     return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(lfp[0], pb[0]), compare(*lfp), compare(*pb)
 
 

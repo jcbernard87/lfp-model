@@ -137,8 +137,8 @@ def test_agreement(name):
     from benchmarks.pybamm_dfn import CASES as cells
     from benchmarks.pybamm_dfn import LEVELS, compare, run_lfp, run_pybamm
     p = cells[name]
-    lfp = [run_lfp(p, r) for r in LEVELS[name]]
-    pb = [run_pybamm(p, r) for r in LEVELS[name]]
+    lfp = [run_lfp(p, r) for r in LEVELS[name][0]]
+    pb = [run_pybamm(p, r) for r in LEVELS[name][1]]
     for coarse, fine in (lfp, pb):
         d = compare(coarse, fine)
         assert d.max_dv < 1.0e-4 and abs(d.d_capacity) < 1.0e-3, d
