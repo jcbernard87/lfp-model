@@ -170,13 +170,18 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     return Curve(equiv, sol["Voltage [V]"].entries, x * 1.0e6, c[:, k] * 1.0e-6, float(equiv[-1]))
 
 
-def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
+def voltage_difference(a: Curve, b: Curve):
+    """Charge from 2 % to 95 % of the smaller capacity, and the voltage of b - a there [V]."""
     def volts(r, q):
         keep = np.concatenate([[True], np.diff(r.equiv) > 0])
         return PchipInterpolator(r.equiv[keep], r.voltage[keep])(q)
     cap = min(a.capacity, b.capacity)
     q = np.linspace(0.02 * cap, 0.95 * cap, 1000)
-    dv = np.abs(volts(b, q) - volts(a, q))
+    return q, volts(b, q) - volts(a, q)
+
+
+def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
+    dv = np.abs(voltage_difference(a, b)[1])
     inside = (b.x_um >= a.x_um[0]) & (b.x_um <= a.x_um[-1])
     dc = b.c_e[inside] - np.interp(b.x_um[inside], a.x_um, a.c_e)
     return Comparison(float(dv.max()), float(dv.mean()), b.capacity - a.capacity, float(np.abs(dc).max()) / c_bulk)
@@ -211,16 +216,16 @@ def main(plot: str = "pybamm.png") -> None:
     p = CASES["24um_1C"]
     wrong = compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p)))
     print(f"\nWith the cathode's porosity in PyBaMM's separator at 1C: max dV {wrong.max_dv * 1e6:.0f} uV")
-    fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), layout="constrained")
+    fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), sharex=True, layout="constrained")
     for i, (name, a, b, d, da, db) in enumerate(rows):
         print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "
               f"| {d.max_dc_rel:.1e} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
         top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, "))
-        top.plot(b.equiv[::60], b.voltage[::60], "o", ms=4, mfc="none", color=f"C{i}")
-        q = np.linspace(0.02, 0.95, 500) * min(a.capacity, b.capacity)
-        low.plot(q, (np.interp(q, b.equiv, b.voltage) - np.interp(q, a.equiv, a.voltage)) * 1e6, color=f"C{i}")
+        top.plot(b.equiv[60::60], b.voltage[60::60], "o", ms=4, mfc="none", color=f"C{i}")
+        q, dv = voltage_difference(a, b)
+        low.plot(q, dv * 1e6, color=f"C{i}")
     top.set(ylabel="Voltage [V]", title="Lines: lfp-model. Circles: PyBaMM DFN")
-    top.legend()
+    top.legend(loc="lower center", ncols=2)
     low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
     fig.savefig(plot, dpi=130)
 

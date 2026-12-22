@@ -6,6 +6,7 @@ When each number was measured (all on macOS arm64: gfortran 14.2, Apple clang 16
 - **2026-09-28**: the D-14/D-15 checks and their effects.
 - **2026-09-29**, for v0.3.0 (log variables, model.md §10): the corrected-mode rows of section 3 and the D-16 effects. The Fortran and C++ programs used bandsolver 0.1.2; the Python environment still had bandsolver 0.1.1.
 - **2026-09-29**, bandsolver 0.1.2: section 6 (crystal model), except the rest row (2026-10-03).
+- **2026-12-21**, bandsolver 0.1.3, on GitHub Actions (Ubuntu 24.04, gfortran 14, Python 3.12): section 7 (PyBaMM).
 
 Test results are re-run on every change: the public checks run in CI (`pytest`) and recompute everything; no result files are stored in this repository.
 
@@ -103,3 +104,34 @@ Measured on 2026-09-29 (same platform as above, bandsolver 0.1.2).
 | 10⁻¹⁴ | 0.3506 | 0.2124 |
 
 **Cost.** A 1C discharge takes 9.6 s in Python against 5.9 s for the uniform model.
+
+## 7. Comparison with PyBaMM (public, `tests/test_pybamm.py`)
+
+The uniform-particle corrected model and [PyBaMM](https://pybamm.org) 26.12.1.0's half-cell Doyle-Fuller-Newman model (`working electrode: positive`, `particle: uniform profile`) solve the same equations with independent code, discretizations (box method and finite volumes) and time integrators (backward Euler and SUNDIALS IDA). [`benchmarks/pybamm_dfn.py`](../benchmarks/pybamm_dfn.py) runs both on the same cell. A [workflow](../.github/workflows/pybamm.yml) repeats the comparison weekly and on pull requests that change the model.
+
+| Case | Capacity [equivalents] | PyBaMM − lfp-model | Max \|ΔV\| | Mean \|ΔV\| | Max \|Δc\|/c_bulk | lfp-model's own change | PyBaMM's own change |
+|---|---|---|---|---|---|---|---|
+| 24 µm, 0.5C | 0.79732 | −9 × 10⁻⁸ | 1.6 µV | 1.6 µV | 3 × 10⁻⁷ | < 0.1 µV | 1.7 µV |
+| 24 µm, 1C | 0.79728 | −1 × 10⁻⁷ | 3.2 µV | 3.2 µV | 3 × 10⁻⁷ | < 0.1 µV | 3.3 µV |
+| 24 µm, 2C | 0.79697 | −1 × 10⁻⁷ | 6.4 µV | 6.4 µV | 4 × 10⁻⁷ | < 0.1 µV | 6.5 µV |
+| 24 µm, 5C | 0.79391 | −2 × 10⁻⁶ | 16.7 µV | 16.6 µV | 7 × 10⁻⁷ | 3.6 µV | 16.9 µV |
+| 100 µm, 15C | 0.58898 | −1 × 10⁻⁵ | 48.9 µV | 32.9 µV | 4 × 10⁻⁵ | 41.1 µV | 57.8 µV |
+
+Voltages are compared at equal charge from 2 % to 95 % of the capacity, concentration profiles after 900 s divided by the C-rate. "Own change" is the largest voltage change when a code's mesh (and lfp-model's time step) is refined from half the final resolution. The tests require every voltage entry to be below 0.1 mV, capacities within 10⁻³ equivalents and concentrations within 10⁻³ c_bulk.
+
+- **What remains is discretization error.** The differences are as large as PyBaMM's own change, and in the 100 µm case they fall with each refinement of both codes: 431, 204, 99 and 49 µV.
+- **The 100 µm case tests electrolyte transport.** At 15C it delivers 75 % of the 24 µm cell's capacity (96 % at 10C), because the electrolyte runs out at the back of the cathode. The rate is chosen for that, not as a practical one.
+- **The comparison detects a transport defect.** Building PyBaMM's separator transport with the cathode's porosity, a defect like D-2, shifts the 1C voltage by 482 µV, ten times the largest difference in the table.
+
+**Mapping.** Both codes get the same OCP (with lfp-model's logarithmic end terms), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against lfp-model's own functions. PyBaMM's temperature is set so that its RT/F equals lfp-model's rounded constants. Its electrolyte potential is measured against a lithium reference and lfp-model's is electrostatic (D-14, D-15); the cell voltages are the same because c_Li,ref = c_bulk. Four of PyBaMM's defaults differ from this model and are changed:
+
+| PyBaMM default | Here |
+|---|---|
+| A film resistance on the lithium foil | set to zero |
+| Extra terms added to the OCP near θ = 0 and 1 | subtracted from the OCP passed in |
+| Powers of solution variables smoothed below 10⁻³ | exchange currents written with exp and log, which are not smoothed |
+| Conductivity held constant below 10 mol/m³ | limit lowered to 10⁻³ mol/m³ (changes the 100 µm case by 8 µV and 3 × 10⁻⁵ equivalents) |
+
+![Voltage curves of both codes and their difference](pybamm.png)
+
+The comparison covers the corrected mode with uniform particles at constant current. It says nothing about parameter values, the crystal and agglomerate models, or experiments.
