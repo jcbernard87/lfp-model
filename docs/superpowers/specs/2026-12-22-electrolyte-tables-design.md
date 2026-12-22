@@ -32,9 +32,9 @@ with diffusivity P+ = t+ L, P- = (1 - t+) L, L = kappa R T/(F^2 c), kept in the 
 
 For an ideal dilute salt E+ = E- = 0 and the scheme is today's.
 
-**Interpolation.** Monotone cubic (Fritsch-Butland slopes) in ln c of D, kappa/c, t+ and chi, zero slope at both ends;
-the end values are held outside the table (so kappa is proportional to c below it). Continuous first derivative, so
-Newton stays quadratic. A run whose concentration passes the last row says so. Face values: the mean of ln c.
+**Interpolation.** PCHIP (monotone cubic) in ln c of D, kappa/c, t+ and chi; the end values are held outside the table
+(so kappa is proportional to c below it). The first derivative is continuous between the rows and jumps only where the
+values start to be held; zero end slopes would avoid that but distort the end intervals. A run whose concentration passes the last row says so. Face values: the mean of ln c.
 
 **Data**
 - `LiPF6_PC-EC-DMC_Valoen2005.dat`: Valoen & Reimers 2005, all four properties. The fits were checked against MPET's

@@ -86,6 +86,7 @@ class Params:
     dt_min: float = 1.0e-6         # [s] adaptive: smallest step
     dt_max: float = 0.0            # [s] adaptive: largest step (0: write_interval)
     kappa_bg: float = 1.0e-8       # corrected mode: background (solvent) ionic conductivity [S/cm]
+    electrolyte_file: str = ""     # corrected mode: table of D, kappa, t+, thermodynamic factor; '' = D, t_plus
     # --- protocol and output (corrected mode; docs/protocol.md) ---
     steps: str = ""                # empty: classic discharge at C_rate
     cycles: int = 1
@@ -104,6 +105,8 @@ class Params:
             raise ValueError("restart files need mode='corrected'")
         if (self.columns or self.profile_file) and self.mode != "corrected":
             raise ValueError("columns and profiles need mode='corrected'")
+        if self.electrolyte_file and self.mode != "corrected":
+            raise ValueError("electrolyte_file needs mode='corrected'")
         if self.profile_every < 0:
             raise ValueError(f"profile_every must be at least 0, got {self.profile_every}")
         if self.dt_mode not in DT_MODES:

@@ -15,7 +15,8 @@ import bandsolver
 
 from . import kinetics
 from .driver import SolverFailure
-from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, Transport, bounded, converged, equilibrate,
+from .electrolyte import make_transport
+from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, bounded, converged, equilibrate,
                       logit, physical_update, sigmoid)
 from .model import make_mesh
 from .params import Params
@@ -28,7 +29,7 @@ class LogModel:
         self.cs_max = kinetics.cs_max(p)
         self.kin = LogKinetics(coeffs=kinetics._ocp_coeffs(p), cs_max=self.cs_max, k=p.k_rxn, alpha_a=p.alpha_a,
                                alpha_c=p.alpha_c, c_bulk=p.c_bulk, R=p.R, T=p.T, F=p.F)
-        self.tr = Transport(D0=p.D, t_plus=p.t_plus, c_bulk=p.c_bulk, kappa_bg=p.kappa_bg, R=p.R, T=p.T, F=p.F)
+        self.tr = make_transport(p)
         self.el = Electrode(self.mesh, eps=p.eps, eps_sep=p.eps_sep, tau=p.tortuosity, tau_sep=p.tau_sep,
                             sigma=p.sigma, transport=self.tr, particles=(self.kin, p.spec_a, p.vf_AM))
 
