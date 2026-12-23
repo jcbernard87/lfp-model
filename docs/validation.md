@@ -128,7 +128,7 @@ Voltages are compared at equal charge from 2 % to 95 % of the capacity, concentr
 - **The 100 µm case tests electrolyte transport.** At 15C it delivers 75 % of the 24 µm cell's capacity (96 % at 10C), because the electrolyte runs out at the back of the cathode. The rate is chosen for that, not as a practical one.
 - **The comparison detects a transport defect.** Building PyBaMM's separator transport with the cathode's porosity, a defect like D-2, shifts the 1C voltage by 478 µV.
 
-**Mapping.** Both codes get the same OCP (with lfp-model's logarithmic end terms), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against lfp-model's own functions. PyBaMM's temperature is set so that its RT/F equals lfp-model's rounded constants. Its electrolyte potential is measured against a lithium reference and lfp-model's is electrostatic (D-14, D-15); the cell voltages are the same because c_Li,ref = c_bulk. Six of PyBaMM's defaults are changed:
+**Mapping.** Both codes get the same OCP (with lfp-model's logarithmic end terms), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against lfp-model's own functions. PyBaMM's temperature is set so that its RT/F equals lfp-model's rounded constants. Its electrolyte potential is measured against a lithium reference and lfp-model's is that minus (RT/F)·ln(c/c_bulk), the electrostatic potential of an ideal salt (D-14, D-15; model.md §14); the cell voltages are the same because c_Li,ref = c_bulk. Six of PyBaMM's defaults are changed:
 
 | PyBaMM default | Here |
 |---|---|

@@ -236,7 +236,7 @@ s_agg = 3 v_agg/R_agg is the agglomerate surface per electrode volume, with v_ag
 | Φ₂ | Σ A i₂ = +a_x i_n ΔV |
 | c_s | (1−ε_agg) ∂c_s/∂t = −a_x i_n/F, at every node |
 
-- The pores carry the electrode's electrolyte: N₊ and i₂ are the full dilute-solution expressions with D₊, D₋ scaled by ε_agg/τ_agg, τ_agg = ε_agg^−½.
+- The pores carry the electrode's electrolyte: N₊ and i₂ are the electrode's full transport expressions (dilute, or those of §14 with `electrolyte_file`) with the properties scaled by ε_agg/τ_agg, τ_agg = ε_agg^−½.
 - a_x = 3(1−ε_agg)/R_p: the agglomerates are made of uniform crystals of radius `R_p`.
 - Butler–Volmer kinetics use the crystal θ, the local pore electrolyte and the local potentials, as in §10 (OCP fit with its tails and Nernst term).
 - **Center:** zero gradient of c, Φ₁ and Φ₂.
@@ -273,7 +273,7 @@ By default the electrolyte is an ideal dilute salt: D and t₊ are constant and 
 
 For an ideal dilute salt E₊ = E₋ = 0 and the scheme is that of §10. (Putting all of the cation's diffusion into the exponential fitting would fail: its effective diffusivity P₊ + E₊ is negative for the Valøen–Reimers electrolyte above about 1.5 M.) The properties on a face are those at the mean of ln c of its two nodes. The background conductivity κ_bg is added as in §10.
 
-**The table** is a text file with one row per concentration, in increasing order, and at least two rows. Blank lines and lines that start with `#` or `!` are skipped.
+**The table** is a text file with one row per concentration, in increasing order, and at least two rows. The columns are separated by blanks or tabs, not commas, and exponents are written with e (`1e-6`). Blank lines and lines that start with `#` or `!` are skipped.
 
 | Column | 1 | 2 | 3 | 4 | 5 |
 |---|---|---|---|---|---|

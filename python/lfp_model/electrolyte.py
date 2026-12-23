@@ -48,7 +48,7 @@ class Table:
     def load(cls, path) -> "Table":
         """Read a table: c [mol/cm3], D [cm2/s], kappa [S/cm], t+, chi per row; '#' and '!' start comment lines."""
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8", errors="replace") as fh:
                 lines = [ln.split() for ln in fh]
         except OSError as e:
             raise ValueError(f"cannot read electrolyte_file {path}") from e

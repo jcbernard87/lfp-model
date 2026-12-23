@@ -1102,7 +1102,7 @@ contains
         !! compute the PCHIP slopes of D, kappa/c, t+ and the factor in ln c.
         character(len=*), intent(in) :: path
         character(len=1024) :: line
-        real(dp) :: row(5), extra(6), last
+        real(dp) :: row(5), last
         real(dp), allocatable :: h(:), dl(:,:)
         integer :: u, ios, pass, n, i, v, k
         real(dp) :: w1, w2
@@ -1119,10 +1119,8 @@ contains
                 line = adjustl(line)
                 if (len_trim(line) == 0 .or. line(1:1) == '#' .or. line(1:1) == '!') cycle
                 n = n + 1
-                read(line,*, iostat=ios) extra
-                if (ios == 0) call table_error(path, n, 'expected 5 numbers (c, D, kappa, t+, thermodynamic factor)')
-                read(line,*, iostat=ios) row
-                if (ios /= 0) call table_error(path, n, 'expected 5 numbers (c, D, kappa, t+, thermodynamic factor)')
+                if (.not. five_numbers(line, row)) &
+                    call table_error(path, n, 'expected 5 numbers (c, D, kappa, t+, thermodynamic factor)')
                 do i = 1, 5
                     if (i == 4) cycle
                     if (.not. (row(i) > 0.0_dp .and. row(i) <= huge(1.0_dp))) &
@@ -1168,6 +1166,31 @@ contains
         end do
         tabulated = .true.
     end subroutine read_electrolyte
+
+    logical function five_numbers(line, row)
+        !! Read exactly five numbers separated by blanks, as the Python and C++ programs do. A list-directed read of
+        !! the whole line would also take commas, empty cells, d exponents and trailing text.
+        character(len=*), intent(in) :: line
+        real(dp), intent(out) :: row(5)
+        character(len=len(line)+1) :: rest
+        integer :: v, i, k, ios
+        five_numbers = .false.
+        row = 0.0_dp
+        rest = line
+        do v = 1, 5
+            rest = adjustl(rest)
+            k = index(rest, ' ') - 1
+            if (k < 1) return
+            if (scan(rest(:k), ',;/*()''"dDqQ') > 0) return
+            do i = 2, k                                 ! 1.0-6 is a number to Fortran only
+                if (scan(rest(i:i), '+-') > 0 .and. scan(rest(i-1:i-1), 'eE') == 0) return
+            end do
+            read(rest(:k),*, iostat=ios) row(v)
+            if (ios /= 0) return
+            rest(:k) = ' '
+        end do
+        five_numbers = len_trim(rest) == 0
+    end function five_numbers
 
     subroutine table_error(path, row, msg)
         character(len=*), intent(in) :: path, msg
