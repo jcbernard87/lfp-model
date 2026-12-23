@@ -115,15 +115,20 @@ The uniform-particle corrected model and [PyBaMM](https://pybamm.org) 26.12.1.0'
 | 24 µm, 1C | 0.79728 | −1 × 10⁻⁷ | 0.1 µV | < 0.1 µV | 3 × 10⁻⁷ | 0.1 µV | < 0.1 µV | 0.1 µV |
 | 24 µm, 2C | 0.79697 | −2 × 10⁻⁷ | 0.1 µV | < 0.1 µV | 4 × 10⁻⁷ | 0.2 µV | < 0.1 µV | 0.1 µV |
 | 24 µm, 5C | 0.79391 | −3 × 10⁻⁶ | 3.4 µV | 0.2 µV | 7 × 10⁻⁷ | 6.7 µV | 3.6 µV | 0.5 µV |
-| 100 µm, 15C | 0.58898 | −2 × 10⁻⁵ | 22.8 µV | 4.4 µV | 4 × 10⁻⁵ | 60.3 µV | 41.1 µV | 3.7 µV |
+| 100 µm, 15C | 0.58898 | −2 × 10⁻⁵ | 22.8 µV | 4.4 µV | 4 × 10⁻⁵ | 60.3 µV | 41.1 µV | 3.6 µV |
+| 24 µm, 5C, Valøen–Reimers table | 0.79373 | −3 × 10⁻⁶ | 1.2 µV | < 0.1 µV | 2 × 10⁻⁷ | 2.6 µV | 1.2 µV | 0.2 µV |
+| 24 µm, 5C, Chen table | 0.79365 | −1 × 10⁻⁶ | 3.3 µV | 0.2 µV | 4 × 10⁻⁷ | 7.0 µV | 3.2 µV | 0.5 µV |
+| 100 µm, 4C, Valøen–Reimers table | 0.78926 | −2 × 10⁻⁶ | 41.2 µV | 3.9 µV | 2 × 10⁻⁵ | 88.0 µV | 41.4 µV | 7.5 µV |
+| 100 µm, 10C, Chen table | 0.66371 | −3 × 10⁻⁵ | 41.1 µV | 8.5 µV | 3 × 10⁻⁴ | 125.7 µV | 49.5 µV | 35.2 µV |
 
 Voltages are compared at equal charge from 2 % to 95 % of the capacity, concentration profiles after 900 s divided by the C-rate. That is before the electrolyte runs out in the 100 µm case, so depletion is checked through the voltage and capacity only. "Own change" is the largest voltage change when a code's mesh (and lfp-model's time step) is refined from half the final resolution. The tests require the codes to agree within 5 µV (24 µm) and 0.1 mV (100 µm), each code's own change to be below 0.1 mV, capacities within 10⁻³ equivalents and concentrations within 10⁻³ c_bulk.
 
-- **What remains is lfp-model's discretization error.** Where the difference exceeds 1 µV, it is smaller than lfp-model's own change, larger than PyBaMM's, and falls by half or more with one refinement.
+- **What remains is discretization error, mostly lfp-model's.** Where the difference exceeds 1 µV, it is about as large as lfp-model's own change or smaller, larger than PyBaMM's, and falls by half or more with one refinement.
+- **The table cases test the concentrated-solution transport** (model.md §14). PyBaMM does not read the tables: it evaluates the published fits, most of them its own copies, held above the last row as lfp-model holds them. At 100 µm and 4C the Valøen–Reimers electrolyte reaches 1.8 M at the foil, where the cation's effective diffusivity is negative. At 100 µm and 10C the Chen electrolyte runs out at the back of the cathode and passes 10 M at the foil, five times the table's last row: a test of the numerics, not a prediction.
 - **The 100 µm case tests electrolyte transport.** At 15C it delivers 75 % of the 24 µm cell's capacity (96 % at 10C), because the electrolyte runs out at the back of the cathode. The rate is chosen for that, not as a practical one.
 - **The comparison detects a transport defect.** Building PyBaMM's separator transport with the cathode's porosity, a defect like D-2, shifts the 1C voltage by 478 µV.
 
-**Mapping.** Both codes get the same OCP (with lfp-model's logarithmic end terms), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against lfp-model's own functions. PyBaMM's temperature is set so that its RT/F equals lfp-model's rounded constants. Its electrolyte potential is measured against a lithium reference and lfp-model's is electrostatic (D-14, D-15); the cell voltages are the same because c_Li,ref = c_bulk. Five of PyBaMM's defaults are changed:
+**Mapping.** Both codes get the same OCP (with lfp-model's logarithmic end terms), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against lfp-model's own functions. PyBaMM's temperature is set so that its RT/F equals lfp-model's rounded constants. Its electrolyte potential is measured against a lithium reference and lfp-model's is electrostatic (D-14, D-15); the cell voltages are the same because c_Li,ref = c_bulk. Six of PyBaMM's defaults are changed:
 
 | PyBaMM default | Here |
 |---|---|
@@ -131,8 +136,11 @@ Voltages are compared at equal charge from 2 % to 95 % of the capacity, concentr
 | Extra terms added to the OCP near θ = 0 and 1 | subtracted from the OCP passed in |
 | Powers of solution variables smoothed below 10⁻³ | exchange currents written with exp and log, which are not smoothed |
 | Conductivity averaged arithmetically onto the face between separator and cathode, which makes the voltage first order in the mesh | harmonic mean, second order (`"harmonic flux coefficients"`); the default adds 1.6 to 16.7 µV to the 24 µm cases |
-| Conductivity held constant below 10 mol/m³ | limit lowered to 10⁻³ mol/m³ (changes the 100 µm case by 8 µV and 3 × 10⁻⁵ equivalents) |
+| Conductivity held constant below 10 mol/m³ | limit lowered to 10⁻³ mol/m³ (changes the 100 µm, 15C case by 8 µV and 3 × 10⁻⁵ equivalents) |
+| Concentration gradient at the foil set with 1/D extrapolated to it, then multiplied by D extrapolated to it. The product is not one when D depends on c, and the salt inventory drifts (by 0.6 % at 24 µm and 5C with the Chen table on the default mesh) | gradient divided by the same extrapolated D, so that exactly (1 − t₊)i/F enters; the drift is below 10⁻⁷. No effect when D is constant |
 
 ![Voltage curves of both codes and their difference](pybamm.png)
+
+![The same for the electrolyte tables](pybamm_tables.png)
 
 The comparison covers the corrected mode with uniform particles at constant current. It says nothing about parameter values, the crystal and agglomerate models, or experiments.
