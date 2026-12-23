@@ -7,6 +7,7 @@ Corrected mode runs a protocol of cc / cv / rest steps, each time step solved wi
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
@@ -251,6 +252,7 @@ class Stepper:
         from . import output
         self.profiles, self.n_rows, self.last_profiled = [], 0, -1
         self.profile_times = output.times(p.profile_times) if p.profile_file else []
+        self.c_top = 0.0                         # the highest electrolyte concentration in the output rows
         self.profile_vars = output.choose(self.profile_names(), p.profile_vars, "profile variable") \
             if p.profile_file else []
 
@@ -334,6 +336,7 @@ class Stepper:
 
     def row(self, t, c, mAhg, I, k):
         self._record_profile(t, c, I)
+        self.c_top = max(self.c_top, self.highest_conc(c))
         r = _row(self.p, t, self.model.electrode(c), mAhg, I, k)
         if hasattr(c, "xc"):                     # crystal model: theta at the first and last crystal
             m = self.model
@@ -346,6 +349,13 @@ class Stepper:
             w = m.dV / m.dV.sum()
             r = r + (float(th[0, -1]), float(th[0] @ w), float(th[-1, -1]), float(th[-1] @ w))
         return r
+
+    def highest_conc(self, c):
+        """The highest electrolyte concentration [mol/cm3], the agglomerates' pores included."""
+        u = float(self.model.electrode(c)[:, 0].max())
+        if hasattr(c, "ca"):
+            u = max(u, float(c.ca[..., 0].max()))
+        return self.p.c_bulk * math.exp(u)
 
     def finite(self, c):
         if hasattr(c, "xc"):
@@ -371,6 +381,10 @@ def _run_protocol(p: Params, *, backend: str, pivot: str, max_steps: Optional[in
         start = (stepper.from_restart(r["arrays"]), r["t"], r["mAhg"], r["I"])
     res = run_protocol(stepper, max_steps=max_steps, result=Result(), start=start)
     res.columns = p.columns
+    table = getattr(stepper.model.tr, "table", None)
+    if table is not None and stepper.c_top > table.c[-1]:
+        warnings.warn(f"the electrolyte concentration reached {stepper.c_top:.3E} mol/cm3, above the last row of "
+                      f"{p.electrolyte_file} ({table.c[-1]:.3E}): its last values were used there", stacklevel=2)
     if p.profile_file:
         if stepper.last_profiled != stepper.n_rows - 1:        # the last row's state
             t, _, I = res.end

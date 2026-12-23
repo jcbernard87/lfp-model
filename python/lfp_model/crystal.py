@@ -17,7 +17,8 @@ import bandsolver
 
 from . import kinetics
 from .driver import SolverFailure, limit_reason
-from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, Transport, bounded, converged,
+from .electrolyte import make_transport
+from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, bounded, converged,
                       equilibrate, logit, physical_update, sigmoid)
 from .model import make_mesh
 from .params import CRYSTAL_SHAPES, Params
@@ -87,7 +88,7 @@ class CrystalModel:
         self.cs_max = kinetics.cs_max(p)
         self.kin = LogKinetics(coeffs=kinetics._ocp_coeffs(p), cs_max=self.cs_max, k=p.k_rxn, alpha_a=p.alpha_a,
                                alpha_c=p.alpha_c, c_bulk=p.c_bulk, R=p.R, T=p.T, F=p.F)
-        self.tr = Transport(D0=p.D, t_plus=p.t_plus, c_bulk=p.c_bulk, kappa_bg=p.kappa_bg, R=p.R, T=p.T, F=p.F)
+        self.tr = make_transport(p)
         self.el = Electrode(m, eps=p.eps, eps_sep=p.eps_sep, tau=p.tortuosity, tau_sep=p.tau_sep,
                             sigma=p.sigma, transport=self.tr)   # particles=None: the S column is frozen
 

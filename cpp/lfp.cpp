@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -233,6 +234,7 @@ struct Params {
     int cycles = 1;
     double write_interval = 18.0;          // [s], corrected mode
     double kappa_bg = 1.0e-8;              // corrected: background (solvent) ionic conductivity [S/cm]
+    std::string electrolyte_file;          // corrected: table of D, kappa, t+, thermodynamic factor (empty: D, t_plus)
     std::string file = "Time_Voltage.txt";
     std::string restart_read, restart_write;  // corrected mode: restart files (#23)
     std::string columns, profile_file, profile_vars, profile_times;  // corrected mode: configurable output (#22)
@@ -281,13 +283,13 @@ Params read_input(const std::string& path) {
                                                 {"restart_read", &p.restart_read}, {"restart_write", &p.restart_write},
                                                 {"columns", &p.columns}, {"profile_file", &p.profile_file},
                                                 {"profile_vars", &p.profile_vars}, {"profile_times", &p.profile_times},
-                                                {"dt_mode", &p.dt_mode},
+                                                {"dt_mode", &p.dt_mode}, {"electrolyte_file", &p.electrolyte_file},
                                                 {"particle_model", &p.particle_model},
                                                 {"crystal_shape", &p.crystal_shape}};
     // the groups and their names, as the Fortran program's namelists declare them
     const std::map<std::string, std::set<std::string>> groups = {
         {"cell", {"l_cath_um", "l_sep", "nj", "sep_node", "eps", "eps_am", "f_am", "eps_sep", "tau_sep", "bruggeman", "nj_crystal"}},
-        {"electrolyte", {"d", "t_plus", "c_bulk", "z_plus", "z_minus", "kappa_bg"}},
+        {"electrolyte", {"d", "t_plus", "c_bulk", "z_plus", "z_minus", "kappa_bg", "electrolyte_file"}},
         {"active", {"sigma", "m", "rho", "q_th", "r_p", "k_rxn", "alpha_a", "alpha_c", "k_li", "c_li_ref", "particle_model", "crystal_shape", "d_c"}},
         {"constants", {"r", "t", "f"}},
         {"operation", {"c_rate", "phi1_init", "phi2_init", "cs_init", "t_max", "n_steps", "v_min", "v_max"}},
@@ -323,6 +325,83 @@ Params read_input(const std::string& path) {
     }
     return p;
 }
+
+// ============================== electrolyte table (docs/model.md section 14) ==============================
+// D [cm2/s], kappa/c, t+ and chi = 1 + dln f/dln c as PCHIP interpolants in ln c, held constant outside the rows.
+struct Table {
+    std::vector<double> x;                      // ln c
+    std::vector<std::vector<double>> y, m;      // [4][rows]: values and slopes
+    double top = 0.0;                           // the last row's c [mol/cm3]
+
+    static double end_slope(double h0, double h1, double d0, double d1) {  // PCHIP's one-sided slope at an end
+        const double e = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if (e * d0 <= 0.0) return 0.0;
+        if (d0 * d1 <= 0.0 && std::abs(e) > 3.0 * std::abs(d0)) return 3.0 * d0;
+        return e;
+    }
+    // rows of c, D, kappa, t+, chi; '#' and '!' start comment lines
+    void load(const std::string& path) {
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("cannot read electrolyte_file " + path);
+        y.assign(4, {});
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream words(line);
+            std::vector<double> row;
+            std::string word;
+            bool bad = false, comment = false;
+            while (words >> word) {
+                if (row.empty() && !bad && (word[0] == '#' || word[0] == '!')) { comment = true; break; }
+                char* end = nullptr;
+                row.push_back(std::strtod(word.c_str(), &end));
+                bad = bad || *end != '\0';
+            }
+            if (comment || row.empty()) continue;
+            const std::string at = path + ", row " + std::to_string(x.size() + 1) + ": ";
+            if (bad || row.size() != 5)
+                throw std::runtime_error(at + "expected 5 numbers (c, D, kappa, t+, thermodynamic factor)");
+            for (int k : {0, 1, 2, 4})
+                if (!(row[k] > 0.0 && std::isfinite(row[k])))
+                    throw std::runtime_error(at + "c, D, kappa and the thermodynamic factor must be positive");
+            if (!(row[3] > 0.0 && row[3] < 1.0)) throw std::runtime_error(at + "t+ must be between 0 and 1");
+            if (row[0] <= top) throw std::runtime_error(at + "c must increase");
+            top = row[0];
+            x.push_back(std::log(row[0]));
+            y[0].push_back(row[1]); y[1].push_back(row[2] / row[0]); y[2].push_back(row[3]); y[3].push_back(row[4]);
+        }
+        const std::size_t n = x.size();
+        if (n < 2) throw std::runtime_error(path + ": a table needs at least 2 rows");
+        m.assign(4, std::vector<double>(n, 0.0));
+        std::vector<double> h(n - 1), d(n - 1);
+        for (int v = 0; v < 4; ++v) {
+            for (std::size_t k = 0; k + 1 < n; ++k) { h[k] = x[k + 1] - x[k]; d[k] = (y[v][k + 1] - y[v][k]) / h[k]; }
+            if (n == 2) { m[v][0] = m[v][1] = d[0]; continue; }
+            m[v][0] = end_slope(h[0], h[1], d[0], d[1]);
+            m[v][n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+            for (std::size_t k = 1; k + 1 < n; ++k)
+                if (d[k - 1] * d[k] > 0.0) {
+                    const double w1 = 2.0 * h[k] + h[k - 1], w2 = h[k] + 2.0 * h[k - 1];
+                    m[v][k] = (w1 + w2) / (w1 / d[k - 1] + w2 / d[k]);
+                }
+        }
+    }
+    void values(double lnc, double* out, double* dout) const {
+        const std::size_t n = x.size();
+        if (lnc <= x[0] || lnc >= x[n - 1]) {
+            const std::size_t k = lnc <= x[0] ? 0 : n - 1;
+            for (int v = 0; v < 4; ++v) { out[v] = y[v][k]; dout[v] = 0.0; }
+            return;
+        }
+        const std::size_t k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), lnc) - x.begin()) - 1;
+        const double h = x[k + 1] - x[k], q = (lnc - x[k]) / h;
+        for (int v = 0; v < 4; ++v) {
+            const double y0 = y[v][k], y1 = y[v][k + 1], m0 = h * m[v][k], m1 = h * m[v][k + 1];
+            const double a2 = 3.0 * (y1 - y0) - 2.0 * m0 - m1, a3 = m0 + m1 - 2.0 * (y1 - y0);
+            out[v] = y0 + q * (m0 + q * (a2 + q * a3));
+            dout[v] = (m0 + q * (2.0 * a2 + 3.0 * q * a3)) / h;
+        }
+    }
+};
 
 // ============================== model ==============================
 constexpr int NV = 4, IC = 0, IP1 = 1, IP2 = 2, ICS = 3;
@@ -407,6 +486,8 @@ struct Model {
     bool full_current;
     double dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c;
     double dplus = 0.0, dminus = 0.0;  // ion diffusivities (corrected mode)
+    bool tabulated = false;            // the electrolyte's properties come from electrolyte_file
+    Table table;
     int s;  // 0-based interface node
     std::vector<double> dx, aW, aE, bW, bE;
     // crystal model (corrected mode; docs/model.md section 12): one crystal per cathode volume,
@@ -429,6 +510,7 @@ struct Model {
             throw std::runtime_error("restart files need mode='corrected'");
         if (faithful && (!p.columns.empty() || !p.profile_file.empty()))
             throw std::runtime_error("columns and profiles need mode='corrected'");
+        if (faithful && !p.electrolyte_file.empty()) throw std::runtime_error("electrolyte_file needs mode='corrected'");
         if (p.profile_every < 0)
             throw std::runtime_error("profile_every must be at least 0, got " + std::to_string(p.profile_every));
         if (faithful) {  // single-precision literals of the original (D-4)
@@ -461,6 +543,7 @@ struct Model {
         const double d_cat = p.D * (1.0 + (t_an / p.t_plus)) / (2.0 * t_an / p.t_plus);
         const double d_an = d_cat * t_an / p.t_plus;
         dplus = d_cat; dminus = d_an;
+        if (!p.electrolyte_file.empty()) { table.load(p.electrolyte_file); tabulated = true; }
         const double u_cat = d_cat / (p.R * p.T), u_an = d_an / (p.R * p.T);
         dcat_s = d_cat / p.tau_sep; dan_s = d_an / p.tau_sep; ucat_s = u_cat / p.tau_sep; uan_s = u_an / p.tau_sep;
         dcat_c = d_cat / tortuosity; dan_c = d_an / tortuosity; ucat_c = u_cat / tortuosity; uan_c = u_an / tortuosity;
@@ -686,6 +769,7 @@ struct Model {
     }
     // face fluxes (N+, i1, i2) from xa to xb (Scharfetter-Gummel) and derivatives dFa, dFb [3][NV]
     void sg_face(const double* xa, const double* xb, double g, double gs, double* Fv, double* dFa, double* dFb) const {
+        if (tabulated) { table_face(xa, xb, g, gs, Fv, dFa, dFb); return; }
         const double F = p.F, ff = F / (p.R * p.T);
         const double ca = p.c_bulk * std::exp(xa[IC]), cb = p.c_bulk * std::exp(xb[IC]), d = ff * (xb[IP2] - xa[IP2]);
         const double Bp = bern(d), Bm = bern(-d), dBp = bern_p(d), dBm = bern_p(-d);
@@ -704,6 +788,41 @@ struct Model {
         dFb[1 * NV + IP1] = -gs;
         dFa[2 * NV + IC] = F * (dFa[0 * NV + IC] - g * dminus * Bm * ca);
         dFb[2 * NV + IC] = F * (dFb[0 * NV + IC] + g * dminus * Bp * cb);
+        dFa[2 * NV + IP2] = -F * ff * (dNp_dd - dNm_dd) + kb;
+        dFb[2 * NV + IP2] = F * ff * (dNp_dd - dNm_dd) - kb;
+    }
+    // sg_face for a concentrated solution: each ion is an ideal ion (Scharfetter-Gummel, diffusivity Pp = t+ L or
+    // Pm = (1 - t+) L, L = kappa RT/(F^2 c)) plus the rest of its diffusion, -E grad(c), centred. The properties
+    // are taken at the mean ln c.
+    void table_face(const double* xa, const double* xb, double g, double gs, double* Fv, double* dFa, double* dFb) const {
+        const double F = p.F, ff = F / (p.R * p.T);
+        const double ca = p.c_bulk * std::exp(xa[IC]), cb = p.c_bulk * std::exp(xb[IC]);
+        double y[4], dy[4];
+        table.values(std::log(p.c_bulk) + 0.5 * (xa[IC] + xb[IC]), y, dy);
+        const double cc = 1.0 / (F * ff), L = y[1] * cc, dL = dy[1] * cc, sa = 1.0 - y[2], dsa = -dy[2];
+        const double w = sa * y[3], dw = dsa * y[3] + sa * dy[3];
+        const double Pp = y[2] * L, dPp = dy[2] * L + y[2] * dL, Pm = sa * L, dPm = dsa * L + sa * dL;
+        const double Ep = y[0] - 2.0 * Pp * w, dEp = dy[0] - 2.0 * (dPp * w + Pp * dw);
+        const double Em = y[0] - 2.0 * Pm * (1.0 - w), dEm = dy[0] - 2.0 * (dPm * (1.0 - w) - Pm * dw);
+        const double d = ff * (xb[IP2] - xa[IP2]);
+        const double Bp = bern(d), Bm = bern(-d), dBp = bern_p(d), dBm = bern_p(-d);
+        const double Sp = Bp * ca - Bm * cb, Sm = Bm * ca - Bp * cb, dc = ca - cb;
+        const double Np = g * (Pp * Sp + Ep * dc), Nm = g * (Pm * Sm + Em * dc);
+        const double qp = 0.5 * g * (dPp * Sp + dEp * dc), qm = 0.5 * g * (dPm * Sm + dEm * dc);  // through the properties
+        const double dNp_dd = g * Pp * (dBp * ca + dBm * cb), dNm_dd = g * Pm * (-dBm * ca - dBp * cb);
+        const double kb = g * p.kappa_bg;
+        Fv[0] = Np;
+        Fv[1] = -gs * (xb[IP1] - xa[IP1]);
+        Fv[2] = F * (Np - Nm) - kb * (xb[IP2] - xa[IP2]);
+        for (int z = 0; z < 3 * NV; ++z) { dFa[z] = 0.0; dFb[z] = 0.0; }
+        dFa[0 * NV + IC] = g * (Pp * Bp + Ep) * ca + qp;
+        dFb[0 * NV + IC] = -g * (Pp * Bm + Ep) * cb + qp;
+        dFa[0 * NV + IP2] = -ff * dNp_dd;
+        dFb[0 * NV + IP2] = ff * dNp_dd;
+        dFa[1 * NV + IP1] = gs;
+        dFb[1 * NV + IP1] = -gs;
+        dFa[2 * NV + IC] = F * (dFa[0 * NV + IC] - g * (Pm * Bm + Em) * ca - qm);
+        dFb[2 * NV + IC] = F * (dFb[0 * NV + IC] + g * (Pm * Bp + Em) * cb - qm);
         dFa[2 * NV + IP2] = -F * ff * (dNp_dd - dNm_dd) + kb;
         dFb[2 * NV + IP2] = F * ff * (dNp_dd - dNm_dd) - kb;
     }
@@ -1370,7 +1489,13 @@ int main(int argc, char** argv) {
                 if (due) { write_profile(); last_prof = i; }
             };
             // the time series with the chosen columns: the state A5, Time and Voltage F12.5, Step I15, others ES15.5
+            double c_top = 0.0;  // the highest electrolyte concentration of the output rows, agglomerate pores included
             auto write_row = [&](bool header, int step) {
+                if (m.tabulated) {
+                    for (int j = 0; j < nj; ++j) c_top = std::max(c_top, p.c_bulk * std::exp(c[j * NV + IC]));
+                    if (m.agglom)
+                        for (std::size_t k = IC; k < xc.size(); k += NV) c_top = std::max(c_top, p.c_bulk * std::exp(xc[k]));
+                }
                 if (!use_columns) {
                     write_row_default(header, step);
                     profile_hook();
@@ -1845,6 +1970,9 @@ int main(int argc, char** argv) {
                 if (last_prof != n_rows - 1) write_profile();
                 std::fclose(pf);
             }
+            if (m.tabulated && c_top > m.table.top)
+                std::fprintf(stderr, "warning: the electrolyte concentration reached %.3E mol/cm3, above the last row of "
+                             "%s (%.3E): its last values were used there\n", c_top, p.electrolyte_file.c_str(), m.table.top);
             if (!p.restart_write.empty())
                 write_restart(p.restart_write, p.particle_model, t, mAhg, m.i_app, c, nj, xc, m.nl);
         }

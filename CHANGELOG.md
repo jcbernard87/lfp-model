@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Concentrated-solution electrolyte** (corrected mode, all particle models and all three languages; #29): `electrolyte_file` names a table of diffusivity, conductivity, transference number and thermodynamic factor against concentration, used instead of `D` and `t_plus` (docs/model.md section 14). Two LiPF₆ tables in `input/electrolytes/`. Checked against PyBaMM with the published fits: the voltages agree within 0.05 mV. Off by default: the output is unchanged.
 - **Comparison with PyBaMM** (#28): the uniform-particle corrected model and PyBaMM's half-cell DFN agree within 0.03 mV between 2 % and 95 % of the capacity, from 0.5C to an electrolyte-limited discharge (docs/validation.md section 7). New optional extra `benchmark`, `benchmarks/pybamm_dfn.py`, `tests/test_pybamm.py` and a weekly workflow. No change to the model.
 
 ## 0.7.0 (2026-11-10)

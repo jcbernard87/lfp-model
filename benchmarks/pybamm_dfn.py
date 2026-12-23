@@ -11,6 +11,7 @@ import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -19,6 +20,7 @@ from scipy.interpolate import PchipInterpolator
 os.environ.setdefault("PYBAMM_DISABLE_TELEMETRY", "true")
 
 import pybamm  # noqa: E402
+from pybamm.input.parameters.lithium_ion import Chen2020, Xu2019  # noqa: E402
 from pybamm.parameters.lithium_ion_parameters import U_asymptotes  # noqa: E402
 
 from lfp_model import kinetics  # noqa: E402
@@ -29,6 +31,53 @@ from lfp_model.simulate import run  # noqa: E402
 OPTIONS = {"working electrode": "positive", "particle": "uniform profile"}
 # PyBaMM holds the conductivity constant below 10 mol/m3, a concentration the depleted 100 um cell goes below
 KAPPA_FLOOR = 1.0e-3      # [mol/m3]
+
+
+TABLES = Path(__file__).resolve().parents[1] / "input" / "electrolytes"
+VALOEN = str(TABLES / "LiPF6_PC-EC-DMC_Valoen2005.dat")
+CHEN = str(TABLES / "LiPF6_EC-EMC_Chen2020.dat")
+T_TABLES = 298.15         # [K] the temperature of the tables
+
+
+def _valoen_factor(c_e):
+    """1 + dln f/dln c of Valoen and Reimers 2005 (PyBaMM ships only their D and kappa)."""
+    c = c_e / 1000
+    root = pybamm.exp(0.5 * pybamm.log(c))
+    return (0.601 - 0.24 * root + 0.982 * (1 - 0.0052 * (T_TABLES - 294)) * c * root) / (1 - 0.38)
+
+
+# The published fits behind the tables, from PyBaMM where it has them: last row [mol/m3], D(c), kappa(c), t+, factor(c)
+FITS = {
+    VALOEN: (3000.0, lambda c: Xu2019.electrolyte_diffusivity_Valoen2005(c, T_TABLES),
+             lambda c: Xu2019.electrolyte_conductivity_Valoen2005(c, T_TABLES), 0.38, _valoen_factor),
+    CHEN: (2000.0, lambda c: Chen2020.electrolyte_diffusivity_Nyman2008(c, T_TABLES),
+           lambda c: Chen2020.electrolyte_conductivity_Nyman2008(c, T_TABLES), 0.2594, lambda c: pybamm.Scalar(1.0)),
+}
+
+
+def _electrolyte(p: Params) -> dict:
+    """PyBaMM's electrolyte: the dilute one of D and t_plus, or the fits behind p.electrolyte_file, held above its
+    last row as lfp-model holds them."""
+    if p.electrolyte_file:
+        top, D, kappa, t_plus, factor = FITS[p.electrolyte_file]
+
+        def held(c_e):
+            return pybamm.minimum(c_e, top)
+        return {
+            "Cation transference number": t_plus,
+            "Thermodynamic factor": lambda c_e, T: factor(held(c_e)),
+            "Electrolyte diffusivity [m2.s-1]": lambda c_e, T: D(held(c_e)),
+            "Electrolyte conductivity [S.m-1]":
+                lambda c_e, T: kappa(held(c_e)) * c_e / held(c_e) + 100.0 * p.kappa_bg,
+        }
+    tr = Transport(D0=p.D, t_plus=p.t_plus, c_bulk=p.c_bulk, kappa_bg=p.kappa_bg, R=p.R, T=p.T, F=p.F)
+    return {
+        "Cation transference number": p.t_plus,
+        "Thermodynamic factor": 1.0,
+        "Electrolyte diffusivity [m2.s-1]": p.D * 1.0e-4,
+        "Electrolyte conductivity [S.m-1]":
+            lambda c_e, T: 100.0 * (p.F ** 2 * c_e * 1.0e-6 * (tr.Dp + tr.Dm) / (p.R * p.T) + p.kappa_bg),
+    }
 
 
 @contextmanager
@@ -55,7 +104,6 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
     cs_max = kinetics.cs_max(p)
     a0, a1, b1, c1, a2, b2, c2 = kinetics._ocp_coeffs(p)
     s_e = logit(LogKinetics.THETA_TAIL)
-    tr = Transport(D0=p.D, t_plus=p.t_plus, c_bulk=p.c_bulk, kappa_bg=p.kappa_bg, R=p.R, T=p.T, F=p.F)
 
     def ocp(sto):
         s = pybamm.log(sto / (1 - sto))
@@ -73,9 +121,6 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
 
     def j0_li(c_e, c_Li, T):
         return 1.0e4 * p.F * p.k_Li * root(c_e * 1.0e-6 * p.c_Li_ref)
-
-    def kappa(c_e, T):
-        return 100.0 * (p.F ** 2 * c_e * 1.0e-6 * (tr.Dp + tr.Dm) / (p.R * p.T) + p.kappa_bg)
 
     pv = pybamm.ParameterValues("Xu2019")                    # a lithium-metal half cell; what matters is replaced
     pv.update({
@@ -108,10 +153,7 @@ def pybamm_parameters(p: Params) -> pybamm.ParameterValues:
         "Separator porosity": p.eps_sep,
         "Separator Bruggeman coefficient (electrolyte)": math.log(p.eps_sep / p.tau_sep) / math.log(p.eps_sep),
         "Initial concentration in electrolyte [mol.m-3]": p.c_bulk * 1.0e6,
-        "Cation transference number": p.t_plus,
-        "Thermodynamic factor": 1.0,
-        "Electrolyte diffusivity [m2.s-1]": p.D * 1.0e-4,
-        "Electrolyte conductivity [S.m-1]": kappa,
+        **_electrolyte(p),
         "Ambient temperature [K]": T,
         "Reference temperature [K]": T,
         "Initial temperature [K]": T,
@@ -139,13 +181,28 @@ def run_lfp(p: Params, refine: int, t_end: Optional[float] = None) -> Curve:
     n = 2 ** refine
     dt = 0.9 / (p.C_rate * n)
     q = p.with_(sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=40000 * n * dt, n_steps=40000 * n,
-                write_interval=3.6 / p.C_rate, profile_file="-", profile_vars="c", profile_times=str(900.0 / p.C_rate))
+                write_interval=3.6 / p.C_rate, profile_file=os.devnull, profile_vars="c",
+                profile_times=str(900.0 / p.C_rate))
     r = run(q, max_steps=None if t_end is None else math.ceil(t_end / dt))
     if r.exit_reason != "cutoff_low":
         raise RuntimeError(f"lfp-model did not reach {p.V_min} V at {p.C_rate}C: {r.exit_reason}")
     a = r.array
     _, x, vals = r.profiles[0]
     return Curve(a[:, 2], a[:, 1], x, vals["c"], float(a[-1, 2]))
+
+
+def _set_exact_foil_flux(model) -> None:
+    """Make the salt entering at the foil exactly (1 - t_plus) i/F.
+
+    PyBaMM sets the gradient there with 1/(tau D) extrapolated to the foil, and multiplies it by the extrapolated
+    tau D. When D depends on c the product is not one, and the salt inventory drifts by up to 0.6 % on coarse meshes.
+    """
+    v, param = model.variables, model.param
+    c, T = v["Electrolyte concentration [mol.m-3]"], v["Cell temperature [K]"]
+    into = pybamm.boundary_value(1 - param.t_plus(c, T), "left") * v["Current collector current density [A.m-2]"]
+    D = pybamm.boundary_value(v["Electrolyte transport efficiency"] * param.D_e(c, T), "left")
+    for key in (c, v["Electrolyte concentration concatenation [mol.m-3]"]):
+        model.boundary_conditions[key]["left"] = (-into / param.F / D, "Neumann")
 
 
 def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides: Optional[dict] = None) -> Curve:
@@ -155,6 +212,7 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     pv.update(overrides or {})
     with _kappa_floor(KAPPA_FLOOR):
         model = pybamm.lithium_ion.DFN(OPTIONS)
+        _set_exact_foil_flux(model)
     # By default PyBaMM averages the conductivity arithmetically onto the separator|cathode face, which makes its
     # voltage first order in the mesh; the harmonic mean is second order
     methods = {**model.default_spatial_methods,
@@ -166,6 +224,9 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
     sol = sim.solve([0.0, t_max], t_interp=np.linspace(0.0, t_max, 2201))
     if "Minimum voltage" not in str(sol.termination):
         raise RuntimeError(f"PyBaMM did not reach {p.V_min} V at {p.C_rate}C: {sol.termination}")
+    salt = sol["Total lithium in electrolyte [mol]"].entries
+    if np.abs(salt / salt[0] - 1.0).max() > 1.0e-6:
+        raise RuntimeError("PyBaMM did not conserve the salt")
     equiv = 1000.0 * p.i_specific * sol.t / 3600.0 * p.M * 3.6 / p.F
     mesh = [sim.mesh[d] for d in ("separator", "positive electrode")]
     x = np.concatenate([m.nodes for m in mesh]) - mesh[0].edges[0]
@@ -193,8 +254,16 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
 
 CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
 CASES["100um_15C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=15.0)     # limited by the electrolyte
-LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
-LEVELS["100um_15C"] = (2, 3)                   # its reaction front needs a finer mesh for 0.1 mV
+# concentrated-solution electrolytes from tables: up to 1.8 mol/l at the foil, and limited by the electrolyte
+CASES["24um_5C_Valoen"] = CASES["24um_5C"].with_(electrolyte_file=VALOEN)
+CASES["24um_5C_Chen"] = CASES["24um_5C"].with_(electrolyte_file=CHEN)
+CASES["100um_4C_Valoen"] = Params(mode="corrected", L_cath_um=100.0, C_rate=4.0, electrolyte_file=VALOEN)
+CASES["100um_10C_Chen"] = Params(mode="corrected", L_cath_um=100.0, C_rate=10.0, electrolyte_file=CHEN)
+# the two finest refinements of each case, for lfp-model and for PyBaMM; the finest are compared
+LEVELS = {name: ((1, 2), (1, 2)) for name in CASES}
+LEVELS["100um_15C"] = ((2, 3), (2, 3))         # its reaction front needs a finer mesh for 0.1 mV
+LEVELS["100um_10C_Chen"] = ((2, 3), (3, 4))    # and here PyBaMM's one more
+LEVELS["24um_5C_Chen"] = ((2, 3), (2, 3))      # lfp-model's time step
 
 
 def transport_error(p: Params) -> dict:
@@ -204,7 +273,7 @@ def transport_error(p: Params) -> dict:
 
 def _case(name: str):
     p = CASES[name]
-    lfp, pb = ([run_code(p, r) for r in LEVELS[name]] for run_code in (run_lfp, run_pybamm))
+    lfp, pb = ([run_code(p, r) for r in levels] for run_code, levels in zip((run_lfp, run_pybamm), LEVELS[name]))
     return name, lfp[1], pb[1], compare(lfp[1], pb[1]), compare(lfp[0], pb[0]), compare(*lfp), compare(*pb)
 
 
@@ -217,18 +286,21 @@ def main(plot: str = "pybamm.png") -> None:
         rows = list(pool.map(_case, CASES))
     print("| Case | Capacity, lfp-model | Difference | Max dV [uV] | Mean dV [uV] | Max dc/c_bulk "
           "| Max dV one level coarser [uV] | lfp-model's own change [uV] | PyBaMM's [uV] |\n" + "|---" * 9 + "|")
-    fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), sharex=True, layout="constrained")
-    for i, (name, a, b, d, coarse, da, db) in enumerate(rows):
+    for name, a, b, d, coarse, da, db in rows:
         print(f"| {name} | {a.capacity:.5f} | {d.d_capacity:+.1e} | {d.max_dv * 1e6:.1f} | {d.mean_dv * 1e6:.1f} "
               f"| {d.max_dc_rel:.1e} | {coarse.max_dv * 1e6:.1f} | {da.max_dv * 1e6:.1f} | {db.max_dv * 1e6:.1f} |")
-        top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, "))
-        top.plot(b.equiv[60::60], b.voltage[60::60], "o", ms=4, mfc="none", color=f"C{i}")
-        q, dv = voltage_difference(a, b)
-        low.plot(q, dv * 1e6, color=f"C{i}")
-    top.set(ylabel="Voltage [V]", title="Lines: lfp-model. Circles: PyBaMM DFN")
-    top.legend(loc="center", bbox_to_anchor=(0.45, 0.4), ncols=3)
-    low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
-    fig.savefig(plot, dpi=130)
+    for tables, path in ((False, plot), (True, plot.replace(".png", "_tables.png"))):
+        fig, (top, low) = plt.subplots(2, 1, figsize=(7, 7), height_ratios=(3, 1), sharex=True, layout="constrained")
+        chosen = [r for r in rows if bool(CASES[r[0]].electrolyte_file) == tables]
+        for i, (name, a, b, *_) in enumerate(chosen):
+            top.plot(a.equiv, a.voltage, color=f"C{i}", label=name.replace("um_", " µm, ").replace("C_", "C, "))
+            top.plot(b.equiv[60::60], b.voltage[60::60], "o", ms=4, mfc="none", color=f"C{i}")
+            q, dv = voltage_difference(a, b)
+            low.plot(q, dv * 1e6, color=f"C{i}")
+        top.set(ylabel="Voltage [V]", title="Lines: lfp-model. Circles: PyBaMM DFN")
+        top.legend(loc="center", bbox_to_anchor=(0.45, 0.4), ncols=2 if tables else 3)
+        low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − lfp-model [µV]")
+        fig.savefig(path, dpi=130)
     p = CASES["24um_1C"]
     wrong = compare(run_lfp(p, 1), run_pybamm(p, 1, overrides=transport_error(p)))
     print(f"\nWith the cathode's porosity in PyBaMM's separator at 1C: max dV {wrong.max_dv * 1e6:.0f} uV")
