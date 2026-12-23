@@ -104,6 +104,12 @@ BAD = [
     ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 -1e-6 1e-2 0.3 1.0\n", "row 2: c, D, kappa and the thermodynamic factor must be"),
     ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1e-6 nan 0.3 1.0\n", "row 2: c, D, kappa and the thermodynamic factor must be"),
     ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1e-6 1e-2 1.0 1.0\n", "row 2: t+ must be between 0 and 1"),
+    # forms that a Fortran list-directed read takes: a note, commas, an empty cell, d exponents, no exponent letter
+    ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1e-6 1e-2 0.3 1.0 # note\n", "row 2: expected 5 numbers"),
+    ("1e-3,1e-6,1e-2,0.3,1.0\n2e-3,1e-6,1e-2,0.3,1.0\n", "row 1: expected 5 numbers"),
+    ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3,,1e-2,0.3,1.0\n", "row 2: expected 5 numbers"),
+    ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1d-6 1e-2 0.3 1.0\n", "row 2: expected 5 numbers"),
+    ("1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1.0-6 1e-2 0.3 1.0\n", "row 2: expected 5 numbers"),
 ]
 
 
@@ -114,6 +120,12 @@ def test_bad_tables_are_rejected(tmp_path, text, msg):
     with pytest.raises(ValueError, match="bad.dat") as err:
         electrolyte.Table.load(f)
     assert msg in str(err.value)
+
+
+def test_a_comment_in_another_encoding_is_skipped(tmp_path):
+    f = tmp_path / "latin.dat"
+    f.write_bytes("# Val\u00f8en, 25 \u00b0C\n1e-3 1e-6 1e-2 0.3 1.0\n2e-3 1e-6 1e-2 0.3 1.0\n".encode("latin-1"))
+    assert len(electrolyte.Table.load(f).x) == 2
 
 
 def test_a_missing_table_and_faithful_mode_are_rejected(tmp_path):
