@@ -74,8 +74,7 @@ program lfp
 
     ! ---------------- derived quantities and mode switches ----------------
     logical  :: faithful
-    real(dp) :: lit36, ocp_c(7), spec_a, tortuosity, i_spec, i_app, eps_sep_face, phi1_sign
-    logical  :: full_current
+    real(dp) :: lit36, ocp_c(7), spec_a, tortuosity, i_spec, i_app
     real(dp) :: dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c
     real(dp) :: dplus, dminus                        ! ion diffusivities (corrected mode)
     ! electrolyte table (docs/model.md section 14): ln c, the values D, kappa/c, t+, chi and their PCHIP slopes
@@ -927,16 +926,10 @@ contains
             if (k_rxn < 0) k_rxn = K_FAITHFUL
             lit36 = r32(3.6_dp)
             ocp_c = [(r32(OCP_FIT(j)), j = 1, 7)]
-            eps_sep_face = eps          ! D-2
-            phi1_sign = -1.0_dp         ! D-1
-            full_current = .false.      ! D-11
         else
             if (k_rxn < 0) k_rxn = 1.0e-8_dp*10.0_dp**0.966_dp
             lit36 = 3.6_dp
             ocp_c = OCP_FIT
-            eps_sep_face = eps_sep
-            phi1_sign = 1.0_dp
-            full_current = .true.
         end if
 
         if (faithful) then
@@ -1056,32 +1049,31 @@ contains
         end do
     end function ipow
 
-    ! =============================== kinetics ===============================
+    ! =============================== faithful mode's kinetics ===============================
     real(dp) function cs_max()
         cs_max = (rho/M)*M*Q_th*1000.0_dp*lit36/F
     end function cs_max
 
-    real(dp) function ocp(cs, cc)
-        !! Open-circuit potential [V]; corrected mode adds the Nernst term (RT/F) ln(c/c_bulk) (D-14).
-        real(dp), intent(in) :: cs, cc
+    real(dp) function ocp(cs)
+        !! Open-circuit potential [V], without the electrolyte's Nernst term (D-14).
+        real(dp), intent(in) :: cs
         real(dp) :: th
         th = (cs/(rho/M))/(M*Q_th*1000.0_dp*lit36/F)
         ocp = ocp_c(1) + ocp_c(2)*atan(-(ocp_c(3)*th) + ocp_c(4)) - ocp_c(5)*atan(-(ocp_c(6)*th) + ocp_c(7))
-        if (.not. faithful) ocp = ocp + R*T/F*log(cc/c_bulk)
     end function ocp
 
     real(dp) function rate(cc, cs, p1, p2)
         !! Butler-Volmer current density per interfacial area [A/cm2], anodic positive.
         real(dp), intent(in) :: cc, cs, p1, p2
         real(dp) :: eta, i0
-        eta = p1 - p2 - ocp(cs, cc)
+        eta = p1 - p2 - ocp(cs)
         i0 = F*k_rxn*(cc**alpha_a)*((cs_max() - cs)**alpha_a)*(cs**alpha_c)
-        if (faithful) i0 = r32(i0)     ! D-4: implicitly single precision in the original
+        i0 = r32(i0)     ! D-4: implicitly single precision in the original
         rate = i0*(exp(alpha_a*F*eta/(R*T)) - exp(-(alpha_c*F*eta/(R*T))))
     end function rate
 
     subroutine rate_derivs(cc, cs, p1, p2, i, di)
-        !! Rate and finite-difference derivatives w.r.t. (c, phi1, phi2, cs) (D-6); faithful mode only.
+        !! Rate and finite-difference derivatives w.r.t. (c, phi1, phi2, cs) (D-6).
         real(dp), intent(in) :: cc, cs, p1, p2
         real(dp), intent(out) :: i, di(NV)
         real(dp) :: h
@@ -2356,7 +2348,7 @@ contains
         end if
     end function c_foil
 
-    ! =============================== assembly ===============================
+    ! =============================== faithful mode's assembly ===============================
     subroutine face_coeffs(e, dcat, ucat, dan, uan, cface, gphi2, dd, ff)
         !! Cation-flux (row 1) and ionic-current (row 3) coefficients of one face.
         real(dp), intent(in) :: e, dcat, ucat, dan, uan, cface, gphi2
@@ -2374,9 +2366,10 @@ contains
     subroutine assemble(dt)
         real(dp), intent(in) :: dt
         real(dp) :: dW(NV,NV), dE(NV,NV), fW(NV,NV), fE(NV,NV), rj(NV,NV), gg(NV)
-        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV)
+        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV), eps_face
         integer :: j, k
 
+        eps_face = eps     ! D-2: the separator faces next to the boundary nodes use the cathode porosity
         A = 0.0_dp; B = 0.0_dp; Dm = 0.0_dp; G = 0.0_dp
         do j = 1, nj
             dW = 0.0_dp; dE = 0.0_dp; fW = 0.0_dp; fE = 0.0_dp; rj = 0.0_dp; gg = 0.0_dp
@@ -2393,13 +2386,13 @@ contains
 
             if (j == 1) then
                 ! ---- Li-foil face ----
-                dE(IC,IC)  = -(eps_sep_face*dcat_s)
-                fE(IC,IC)  = -(eps_sep_face*z_plus*ucat_s*F*gE(IP2))
-                dE(IC,IP2) = -(eps_sep_face*z_plus*ucat_s*F*cE(IC))
+                dE(IC,IC)  = -(eps_face*dcat_s)
+                fE(IC,IC)  = -(eps_face*z_plus*ucat_s*F*gE(IP2))
+                dE(IC,IP2) = -(eps_face*z_plus*ucat_s*F*cE(IC))
                 gg(IC) = -i_app/F + (dE(IC,IC)*gE(IC) + fE(IC,IC)*cE(IC))
                 rj(ICS,ICS) = 0.0_dp - 1.0_dp*vf_AM/dt
-                dE(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
-                gg(IP1) = phi1_sign*dE(IP1,IP1)*gE(IP1)
+                dE(IP1,IP1) = -(1.0_dp - eps_face)*sigma
+                gg(IP1) = -dE(IP1,IP1)*gE(IP1)     ! D-1: the sign is wrong
                 rj(IP2,IP2) = 1.0_dp
                 gg(IP2) = 0.0_dp - c(IP2,j)
 
@@ -2418,10 +2411,10 @@ contains
 
             else if (j == s) then
                 ! ---- separator/cathode interface ----
-                call face_coeffs(eps_sep_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
+                call face_coeffs(eps_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
                 call face_coeffs(eps, dcat_c, ucat_c, dan_c, uan_c, cE(IC), gE(IP2), dE, fE)
                 gg(IC) = 0.0_dp - (fW(IC,IC)*cW(IC) + dW(IC,IC)*gW(IC)) + (fE(IC,IC)*cE(IC) + dE(IC,IC)*gE(IC))
-                dW(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
+                dW(IP1,IP1) = -(1.0_dp - eps_face)*sigma
                 dE(IP1,IP1) = -(1.0_dp - eps)*sigma
                 gg(IP1) = 0.0_dp - (fW(IP1,IP1)*cW(IP1) + dW(IP1,IP1)*gW(IP1)) &
                                  + (fE(IP1,IP1)*cE(IP1) + dE(IP1,IP1)*gE(IP1))
@@ -2474,10 +2467,9 @@ contains
     end subroutine assemble
 
     real(dp) function current(ff, dd, cf, gf)
-        !! Ionic-current face value used in the residual (D-11: faithful mode omits diffusion).
+        !! Ionic-current face value used in the residual (D-11: without the diffusion current).
         real(dp), intent(in) :: ff(NV,NV), dd(NV,NV), cf(NV), gf(NV)
         current = ff(IP2,IP2)*cf(IP2) + dd(IP2,IP2)*gf(IP2)
-        if (full_current) current = current + dd(IP2,IC)*gf(IC)
     end function current
 
     subroutine solid_row(i, di, dt, rj, gg)

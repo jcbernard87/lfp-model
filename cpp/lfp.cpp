@@ -558,10 +558,9 @@ using Mat = double[NV][NV];
 struct Model {
     Params p;
     bool faithful;
-    double L_cath, lit36, ocp_c[7], spec_a, tortuosity, i_spec, eps_sep_face, phi1_sign, mass_area, i_1C;
+    double L_cath, lit36, ocp_c[7], spec_a, tortuosity, i_spec, mass_area, i_1C;
     double vf_AM;  // active volume fraction: eps_AM (faithful) or f_AM*(1-eps) (corrected)
     double i_app;  // applied current density [A/cm2]; changes step by step in corrected mode
-    bool full_current;
     double dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c;
     double dplus = 0.0, dminus = 0.0;  // ion diffusivities (corrected mode)
     bool tabulated = false;            // the electrolyte's properties come from electrolyte_file
@@ -596,16 +595,10 @@ struct Model {
             if (p.k_rxn < 0) p.k_rxn = 1.0e-8 * r32(std::pow(10.0, r32(0.966)));
             lit36 = r32(3.6);
             for (int k = 0; k < 7; ++k) ocp_c[k] = r32(OCP_FIT[k]);
-            eps_sep_face = p.eps;   // D-2
-            phi1_sign = -1.0;       // D-1
-            full_current = false;   // D-11
         } else {
             if (p.k_rxn < 0) p.k_rxn = 1.0e-8 * std::pow(10.0, 0.966);
             lit36 = 3.6;
             for (int k = 0; k < 7; ++k) ocp_c[k] = OCP_FIT[k];
-            eps_sep_face = p.eps_sep;
-            phi1_sign = 1.0;
-            full_current = true;
         }
         vf_AM = faithful ? p.eps_AM : p.f_AM * (1.0 - p.eps);
         L_cath = p.L_cath_um * 1.0e-4;  // as in the original, 24 * 1.0d-4
@@ -675,23 +668,20 @@ struct Model {
         a_x = static_cast<double>(k + 1) * vf_AM / p.R_p;
     }
 
-    // ---- kinetics ----
     double cs_max() const { return (p.rho / p.M) * p.M * p.Q_th * 1000.0 * lit36 / p.F; }
-    // open-circuit potential; corrected mode adds the Nernst term (RT/F) ln(c/c_bulk) (D-14)
-    double ocp(double cs, double c) const {
+    // ---- faithful mode's kinetics ----
+    // open-circuit potential, without the electrolyte's Nernst term (D-14)
+    double ocp(double cs) const {
         const double th = (cs / (p.rho / p.M)) / (p.M * p.Q_th * 1000.0 * lit36 / p.F);
-        double u = ocp_c[0] + ocp_c[1] * std::atan(-(ocp_c[2] * th) + ocp_c[3]) - ocp_c[4] * std::atan(-(ocp_c[5] * th) + ocp_c[6]);
-        if (!faithful) u += p.R * p.T / p.F * std::log(c / p.c_bulk);
-        return u;
+        return ocp_c[0] + ocp_c[1] * std::atan(-(ocp_c[2] * th) + ocp_c[3]) - ocp_c[4] * std::atan(-(ocp_c[5] * th) + ocp_c[6]);
     }
     double rate(double c, double cs, double p1, double p2) const {
-        const double eta = p1 - p2 - ocp(cs, c);
+        const double eta = p1 - p2 - ocp(cs);
         double i0 = p.F * p.k_rxn * std::pow(c, p.alpha_a) * std::pow(cs_max() - cs, p.alpha_a) * std::pow(cs, p.alpha_c);
-        if (faithful) i0 = r32(i0);  // D-4
+        i0 = r32(i0);  // D-4
         return i0 * (std::exp(p.alpha_a * p.F * eta / (p.R * p.T)) - std::exp(-(p.alpha_c * p.F * eta / (p.R * p.T))));
     }
     // rate and finite-difference derivatives w.r.t. (c, phi1, phi2, cs) (D-6)
-    // rate and finite-difference derivatives (D-6); faithful mode only
     void rate_derivs(double c, double cs, double p1, double p2, double& i, double di[NV]) const {
         const double h = p.fd_step;
         i = rate(c, cs, p1, p2);
@@ -703,10 +693,7 @@ struct Model {
         di[IP2] = (rate(c, cs, p1, p2 + h) - rate(c, cs, p1, p2 - h)) / (2.0 * h);
     }
 
-    // ---- corrected-mode time step ----
-    // storage coefficients: the time-derivative part of each row is T * (c - c_old)
-
-    // ---- assembly ----
+    // ---- faithful mode's assembly ----
     void face(double e, double dcat, double ucat, double dan, double uan, double cf, double gphi2, Mat& dd, Mat& ff) const {
         const double k = p.z_plus * p.z_plus * ucat + p.z_minus * p.z_minus * uan;
         dd[IC][IC] = -(e * dcat);
@@ -717,9 +704,7 @@ struct Model {
         dd[IP2][IP2] = -(e * (p.F * p.F) * k * cf);
     }
     double current(const Mat& ff, const Mat& dd, const double* cf, const double* gf) const {
-        double v = ff[IP2][IP2] * cf[IP2] + dd[IP2][IP2] * gf[IP2];
-        if (full_current) v = v + dd[IP2][IC] * gf[IC];  // D-11
-        return v;
+        return ff[IP2][IP2] * cf[IP2] + dd[IP2][IP2] * gf[IP2];  // D-11: without the diffusion current
     }
     void solid_row(double i, const double di[NV], double dt, Mat& rj, double* g) const {
         for (int k = 0; k < NV; ++k) rj[ICS][k] = -(spec_a * di[k] / p.F);
@@ -731,6 +716,7 @@ struct Model {
                   std::vector<double>& Dm, std::vector<double>& G) const {
         const int nj = p.nj;
         const double F = p.F, a = spec_a, eps = p.eps, eps_sep = p.eps_sep, sig = p.sigma;
+        const double eps_face = eps;  // D-2: the separator faces next to the boundary nodes use the cathode porosity
         std::fill(A.begin(), A.end(), 0.0); std::fill(B.begin(), B.end(), 0.0);
         std::fill(Dm.begin(), Dm.end(), 0.0); std::fill(G.begin(), G.end(), 0.0);
         auto C = [&](int j, int k) { return c[static_cast<std::size_t>(j) * NV + k]; };
@@ -746,13 +732,13 @@ struct Model {
             const double dxj = dx[j];
 
             if (j == 0) {  // Li-foil face
-                dE[IC][IC] = -(eps_sep_face * dcat_s);
-                fE[IC][IC] = -(eps_sep_face * p.z_plus * ucat_s * F * gE[IP2]);
-                dE[IC][IP2] = -(eps_sep_face * p.z_plus * ucat_s * F * cE[IC]);
+                dE[IC][IC] = -(eps_face * dcat_s);
+                fE[IC][IC] = -(eps_face * p.z_plus * ucat_s * F * gE[IP2]);
+                dE[IC][IP2] = -(eps_face * p.z_plus * ucat_s * F * cE[IC]);
                 g[IC] = -i_app / F + (dE[IC][IC] * gE[IC] + fE[IC][IC] * cE[IC]);
                 rj[ICS][ICS] = 0.0 - 1.0 * vf_AM / dt;
-                dE[IP1][IP1] = -(1.0 - eps_sep_face) * sig;
-                g[IP1] = phi1_sign * dE[IP1][IP1] * gE[IP1];
+                dE[IP1][IP1] = -(1.0 - eps_face) * sig;
+                g[IP1] = -dE[IP1][IP1] * gE[IP1];  // D-1: the sign is wrong
                 rj[IP2][IP2] = 1.0;
                 g[IP2] = 0.0 - C(j, IP2);
             } else if (j < s) {  // separator interior
@@ -766,10 +752,10 @@ struct Model {
                 g[IP1] = 0.0 - (fW[IP1][IP1] * cW[IP1] + dW[IP1][IP1] * gW[IP1]) + (fE[IP1][IP1] * cE[IP1] + dE[IP1][IP1] * gE[IP1]);
                 g[IP2] = 0.0 - current(fW, dW, cW, gW) + current(fE, dE, cE, gE);
             } else if (j == s) {  // separator/cathode interface
-                face(eps_sep_face, dcat_s, ucat_s, dan_s, uan_s, cW[IC], gW[IP2], dW, fW);
+                face(eps_face, dcat_s, ucat_s, dan_s, uan_s, cW[IC], gW[IP2], dW, fW);
                 face(eps, dcat_c, ucat_c, dan_c, uan_c, cE[IC], gE[IP2], dE, fE);
                 g[IC] = 0.0 - (fW[IC][IC] * cW[IC] + dW[IC][IC] * gW[IC]) + (fE[IC][IC] * cE[IC] + dE[IC][IC] * gE[IC]);
-                dW[IP1][IP1] = -(1.0 - eps_sep_face) * sig;
+                dW[IP1][IP1] = -(1.0 - eps_face) * sig;
                 dE[IP1][IP1] = -(1.0 - eps) * sig;
                 g[IP1] = 0.0 - (fW[IP1][IP1] * cW[IP1] + dW[IP1][IP1] * gW[IP1]) + (fE[IP1][IP1] * cE[IP1] + dE[IP1][IP1] * gE[IP1]);
                 g[IP2] = 0.0 - current(fW, dW, cW, gW) + current(fE, dE, cE, gE);
