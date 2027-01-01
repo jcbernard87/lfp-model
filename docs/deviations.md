@@ -120,7 +120,7 @@ See [model.md §8](model.md#8-inactive-code-present-in-the-source-not-executed-i
 ## D-12. Lithium counter-electrode overpotential
 
 - **Where:** `write_all_voltage` (L560–L571); it affects only the reported cell voltage, since the counter electrode is not part of the solved system.
-- **What:** on discharge the original adds η = −0.5·ln(I/i₀,Li)/(αF/RT) = −(RT/F)·ln(I/i₀,Li), with α = 0.5. This is
+- **What:** on discharge the original adds η = −0.5·ln(I/i₀,Li)/(αF/RT) = −(RT/F)·ln(I/i₀,Li), with α = 0.5. (On a charge it takes the logarithm of a negative current, so the voltage is NaN; at zero current it is infinite. All three implementations reproduce both.) This is
   - singular at I = 0 (a rest or a constant-voltage taper would give ±∞)
   - negative for I < i₀,Li, where it should vanish at zero current
   - half the Tafel slope of a Butler–Volmer interface with α = 0.5, since the Tafel limit is (RT/(αF))·ln(I/i₀) = 2(RT/F)·ln(I/i₀)
