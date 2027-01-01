@@ -57,16 +57,8 @@ def exchange_current(p: Params, c, cs):
         with np.errstate(invalid="ignore"):
             i0 = p.F * p.k_rxn * (c ** p.alpha_a) * ((cs_max(p) - cs) ** p.alpha_a) * (cs ** p.alpha_c)
         return np.asarray(i0, dtype=np.float32).astype(np.float64)
-    return exchange_current_and_slope(p, c, cs)[0]
-
-
-def exchange_current_and_slope(p: Params, c, cs):
-    """i0 and d(i0)/dcs in double precision (the c-form equations of docs/model.md section 5)."""
-    with np.errstate(invalid="ignore", divide="ignore"):
-        pre = p.F * p.k_rxn * (c ** p.alpha_a)
-        gv, gs = (cs_max(p) - cs) ** p.alpha_a, cs ** p.alpha_c
-        return pre * gv * gs, pre * (-p.alpha_a * gs * (cs_max(p) - cs) ** (p.alpha_a - 1.0)
-                                     + p.alpha_c * gv * cs ** (p.alpha_c - 1.0))
+    with np.errstate(invalid="ignore"):
+        return p.F * p.k_rxn * (c ** p.alpha_a) * (cs_max(p) - cs) ** p.alpha_a * cs ** p.alpha_c
 
 
 def reaction_rate(p: Params, c, cs, phi1, phi2):
@@ -97,33 +89,6 @@ def reaction_derivatives(p: Params, c, cs, phi1, phi2):
         d_p1 = (f(c, cs, phi1 + h, phi2) - f(c, cs, phi1 - h, phi2)) / (2.0 * h)
         d_p2 = (f(c, cs, phi1, phi2 + h) - f(c, cs, phi1, phi2 - h)) / (2.0 * h)
     return i, d_c, d_cs, d_p1, d_p2
-
-
-def ocp_slope(p: Params, cs):
-    """dU/dcs [V cm3/mol]."""
-    a0, a1, b1, c1, a2, b2, c2 = _ocp_coeffs(p)
-    th = theta(p, cs)
-    dth = 1.0 / (p.mol_vol * (p.M * p.Q_th * 1000.0 * _lit36(p) / p.F))
-    du = a1 * (-b1) / (1.0 + (-(b1 * th) + c1) ** 2) - a2 * (-b2) / (1.0 + (-(b2 * th) + c2) ** 2)
-    return du * dth
-
-
-def reaction_derivatives_analytic(p: Params, c, cs, phi1, phi2):
-    """Rate and exact derivatives (d/dc, d/dcs, d/dphi1, d/dphi2) of the c-form equations (fixes D-6).
-
-    Corrected mode solves in log variables (logcore, since 0.3.0); this c-form path is kept as a reference for the
-    tests (the reference residual) and is not used by any run."""
-    rt = p.R * p.T
-    A_, B_ = p.alpha_a * p.F / rt, p.alpha_c * p.F / rt
-    eta = phi1 - phi2 - ocp(p, cs, c)
-    i0, di0_dcs = exchange_current_and_slope(p, c, cs)
-    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
-        ea, ec = np.exp(A_ * eta), np.exp(-B_ * eta)
-        i = i0 * (ea - ec)
-        di_deta = i0 * (A_ * ea + B_ * ec)
-        d_c = p.alpha_a * i / c - di_deta * (rt / p.F) / c        # includes dU/dc of the Nernst term
-        d_cs = di0_dcs * (ea - ec) - di_deta * ocp_slope(p, cs)
-    return i, d_c, d_cs, di_deta, -di_deta
 
 
 def li_exchange_current(p: Params, c):
