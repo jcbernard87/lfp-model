@@ -137,3 +137,61 @@ def test_fixture_values_reach_the_input(tmp_path):
     assert (p.mode, p.C_rate, p.steps) == ("corrected", 2.0, "cc C=2 t=60")
     with pytest.raises(KeyError):
         native_input(not_a_name=1)
+
+
+# values no run can use, as entries of the input file
+IMPOSSIBLE = [
+    ("cell", "nj = 24, sep_node = 22", "nj - sep_node must be at least 3"),
+    ("cell", "sep_node = 2", "sep_node must be at least 3"),
+    ("cell", "eps = 1.5", "eps must be between 0 and 1"),
+    ("cell", "eps = -0.1", "eps must be between 0 and 1"),
+    ("cell", "eps_sep = 0", "eps_sep must be above 0"),
+    ("cell", "eps_AM = 0", "eps_AM must be above 0"),
+    ("cell", "L_sep = -1e-3", "L_sep must be positive"),
+    ("electrolyte", "t_plus = 1", "t_plus must be between 0 and 1"),
+    ("active", "k_rxn = 0", "k_rxn must be positive"),
+    ("operation", "n_steps = 0", "n_steps must be at least 1"),
+    ("operation", "cs_init = 0", "cs_init must be positive"),
+    ("operation", "V_min = 4.5", "V_min must be below V_max"),
+    ("output", "write_interval = 0", "write_interval must be positive"),
+    ("numerics", "rtol = 0, atol = 0", "rtol and atol must not both be 0"),
+    ("numerics", "newton_max_iter = 0", "newton_max_iter must be at least 1"),
+    ("numerics", "dt_min = 10, dt_max = 5", "dt_min must be at most dt_max"),
+    ("protocol", "cycles = 0", "cycles must be at least 1"),
+    ("protocol", "cycles = -3", "cycles must be at least 1"),
+]
+
+
+def _impossible_nml(group, entry, tmp_path):
+    """A corrected-mode input file with the entry added to its group."""
+    groups = {"numerics": ["mode = 'corrected'"], "output": ["file = 'out.txt'"]}
+    groups.setdefault(group, []).append(entry)
+    nml = tmp_path / "bad.nml"
+    nml.write_text("".join(f"&{g}\n  " + ", ".join(e) + "\n/\n" for g, e in groups.items()))
+    return nml
+
+
+@pytest.mark.parametrize("group,entry,msg", IMPOSSIBLE)
+def test_python_rejects_impossible_values(group, entry, msg, tmp_path):
+    from lfp_model.namelist import load
+    with pytest.raises(ValueError, match=msg):
+        load(_impossible_nml(group, entry, tmp_path))
+
+
+@pytest.mark.parametrize("group,entry,msg", IMPOSSIBLE)
+def test_programs_reject_impossible_values(group, entry, msg, fortran_exe, cpp_exe, tmp_path):
+    """Each program stops before the run; most of these ran to meaningless results or failed later."""
+    nml = _impossible_nml(group, entry, tmp_path)
+    for exe in (fortran_exe, cpp_exe):
+        r = subprocess.run([str(exe), str(nml)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and msg in r.stdout + r.stderr, (exe, r.stdout + r.stderr)
+
+
+def test_params_built_in_python_are_checked():
+    from lfp_model.params import Params
+    with pytest.raises(ValueError, match="nj - sep_node must be at least 3, got -12"):
+        Params(nj=10, sep_node=22)
+    with pytest.raises(ValueError, match="sigma must be finite"):
+        Params(sigma=float("nan"))
+    with pytest.raises(ValueError, match="cycles must be at least 1"):
+        Params().with_(cycles=-3)
