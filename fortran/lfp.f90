@@ -135,6 +135,7 @@ program lfp
     input_file = 'lfp.nml'
     if (command_argument_count() >= 1) call get_command_argument(1, input_file)
     call read_input(trim(input_file))
+    call validate()
     call setup()
 
     open(newunit=ounit, file=trim(file), status='replace', action='write')
@@ -176,10 +177,6 @@ program lfp
     end if
     if (faithful .and. (len_trim(columns) > 0 .or. len_trim(profile_file) > 0)) then
         write(error_unit,'(A)') 'columns and profiles need mode=''corrected'''
-        error stop 2
-    end if
-    if (profile_every < 0) then
-        write(error_unit,'(A,I0)') 'profile_every must be at least 0, got ', profile_every
         error stop 2
     end if
     if (faithful) then
@@ -339,7 +336,7 @@ contains
             if (tk(k) == K_CV .and. tT(k) < 0 .and. tImin(k) < 0) call proto_error(k, 'cv needs t= or Imin= to end')
             if (tk(k) == K_REST .and. tT(k) < 0) call proto_error(k, 'rest needs t=')
         end do
-        cyc = max(1, cycles)
+        cyc = cycles
         nstep = k*cyc
         allocate(skind(nstep), sC(nstep), sV(nstep), sT(nstep), sVmin(nstep), sVmax(nstep), sImin(nstep))
         skind = [(tk(1:k), n1 = 1, cyc)]
@@ -797,6 +794,48 @@ contains
         if (group /= ' ' .or. len(word) > 0) call bad_input('namelist group &'//trim(group)//' has no closing /')
         rewind(u)
     end subroutine check_syntax
+
+    subroutine validate()
+        !! Values no run can use are an error, as in the Python package (Params.validate).
+        call need_all([character(len=16) :: &
+                'L_cath_um', 'L_sep', 'tau_sep', 'D', 'c_bulk', 'z_plus', 'sigma', 'M', 'rho', 'Q_th', 'R_p', &
+                'alpha_a', 'alpha_c', 'D_c', 'R_agg', 'k_Li', 'c_Li_ref', 'R', 'T', 'F', 'cs_init', 't_max', &
+                'fd_step', 'newton_tol', 'dt_min', 'write_interval'], &
+            [L_cath_um, L_sep, tau_sep, D, c_bulk, z_plus, sigma, M, rho, Q_th, R_p, alpha_a, alpha_c, D_c, &
+                R_agg, k_Li, c_Li_ref, R, T, F, cs_init, t_max, fd_step, newton_tol, dt_min, write_interval] > 0, 'positive')
+        call need_all([character(len=16) :: 'rtol', 'atol', 'dt_max', 'kappa_bg'], &
+            [rtol, atol, dt_max, kappa_bg] >= 0, '0 or more')
+        call need_all([character(len=16) :: 'eps', 't_plus', 'eps_agg'], &
+            [eps, t_plus, eps_agg] > 0 .and. [eps, t_plus, eps_agg] < 1, 'between 0 and 1')
+        call need_all([character(len=16) :: 'eps_sep', 'eps_AM', 'f_AM'], &
+            [eps_sep, eps_AM, f_AM] > 0 .and. [eps_sep, eps_AM, f_AM] <= 1, 'above 0 and at most 1')
+        call need_all([character(len=16) :: 'sep_node'], [sep_node] >= 3, 'at least 3')
+        call need_all([character(len=16) :: 'n_steps', 'newton_max_iter', 'cycles'], &
+            [n_steps, newton_max_iter, cycles] >= 1, 'at least 1')
+        call need_all([character(len=16) :: 'profile_every'], [profile_every] >= 0, 'at least 0')
+        call need(k_rxn > 0 .or. k_rxn == -1.0_dp, 'k_rxn must be positive')      ! -1: not given
+        call need(z_minus < 0, 'z_minus must be negative')
+        call need(nj - sep_node >= 3, 'nj - sep_node must be at least 3')
+        call need(V_min < V_max, 'V_min must be below V_max')
+        call need(rtol > 0 .or. atol > 0, 'rtol and atol must not both be 0')
+        call need(dt_min <= merge(dt_max, write_interval, dt_max > 0), &
+            'dt_min must be at most dt_max (write_interval if that is 0)')
+    end subroutine validate
+
+    subroutine need_all(names, ok, rule)
+        character(len=*), intent(in) :: names(:), rule
+        logical, intent(in) :: ok(:)
+        integer :: i
+        do i = 1, size(ok)
+            call need(ok(i), trim(names(i))//' must be '//rule)
+        end do
+    end subroutine need_all
+
+    subroutine need(ok, msg)
+        logical, intent(in) :: ok
+        character(len=*), intent(in) :: msg
+        if (.not. ok) call bad_input(msg)
+    end subroutine need
 
     subroutine bad_input(msg)
         character(len=*), intent(in) :: msg
