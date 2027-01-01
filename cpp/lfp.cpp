@@ -2,8 +2,9 @@
 //
 // A self-contained C++17 program: edit the input file, run, and it writes Time_Voltage.txt.
 // It reads the same namelist input as the Fortran program and the Python package, and
-// contains its own copy of the BAND block-tridiagonal solver (adapted from bandsolver
-// v0.1.1, https://github.com/jcbernard87/bandsolver, BSD-3-Clause), so it needs no library.
+// contains its own copy of the BAND block-tridiagonal solver (from bandsolver v0.1.3,
+// commit 8b75cc4, https://github.com/jcbernard87/bandsolver, BSD-3-Clause; without the second-neighbour
+// terms, which are zero here), so it needs no library. tests/band_copy.cpp compares the two.
 //
 //   build:  c++ -std=c++17 -O2 -ffp-contract=off lfp.cpp -o lfp_cpp
 //   usage:  lfp_cpp [input.nml]          (default input file: lfp.nml)

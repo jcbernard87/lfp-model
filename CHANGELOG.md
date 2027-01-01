@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Embedded solver checked against bandsolver:** a test compares the C++ program's own copy of the BAND solver with the library (v0.1.3) on 1,600 random systems, singular ones included. They agree exactly.
 - **Shorter routines in the Fortran and C++ programs (internal):** each is still one program with the same output. The C++ `main` of over 700 lines is now a cell, an output and a protocol driver; the Fortran program is split the same way.
 - **Particle models share their code (Python, internal):** the crystal and agglomerate models use one condensed Newton iteration (`particles.py`), and every output table is written by one function. Output files are unchanged.
 - **Fix (Python):** a run stopped by `max_steps` ends with a row of its last state, like every other exit. Before, the last steps since the last row were missing, and the final profile belonged to no row.
