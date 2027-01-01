@@ -18,6 +18,9 @@ benchmark = ["pybamm==26.12.1.0; python_version >= '3.11'", "matplotlib"]   # te
 [tool.setuptools.packages.find]
 where = ["python"]
 
+[tool.setuptools.package-data]
+lfp_model = ["default.nml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests", "private_checks"]
 pythonpath = ["."]
