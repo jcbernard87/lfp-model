@@ -75,6 +75,33 @@ def test_cpp_matches_python(cpp_exe, run_native, tmp_path, C_rate, mode):
         np.testing.assert_allclose(vc, vp, rtol=1e-5, atol=1e-9, equal_nan=True)
 
 
+# 300 s from half-full particles: a charge needs lithium to remove
+FAITHFUL_SHORT = dict(t_max=300.0, n_steps=300, cs_init=0.01)
+
+
+@pytest.mark.parametrize("C_rate, state, voltage", [(-1.0, "C", np.nan), (0.0, "D", np.inf)])
+def test_faithful_charge_and_zero_current(C_rate, state, voltage):
+    """The original takes ln(I/i0) of the foil's current (D-12): NaN on charge, infinite at zero current. Python
+    stopped with "math domain error" on the first row."""
+    r = run(Params.faithful(C_rate=C_rate, **FAITHFUL_SHORT))
+    assert r.steps == 300 and {row[0] for row in r.rows} == {state}
+    np.testing.assert_array_equal(r.array[:, 1], voltage)
+    assert np.isfinite(r.array[:, 5]).all()                   # the electrolyte at the foil
+
+
+@pytest.mark.parametrize("which", ["fortran", "cpp"])
+@pytest.mark.parametrize("C_rate", [-1.0, 0.0])
+def test_faithful_charge_and_zero_current_match_python(request, run_native, tmp_path, which, C_rate):
+    exe = request.getfixturevalue(f"{which}_exe")
+    out = run_native(exe, C_rate=C_rate, mode="faithful", name=f"{which}.txt", **FAITHFUL_SHORT)
+    p_out = tmp_path / "py.txt"
+    run(Params.faithful(C_rate=C_rate, **FAITHFUL_SHORT)).write(p_out)
+    sn, vn = read_tv(out)
+    sp, vp = read_tv(p_out)
+    assert sn == sp and vn.shape == vp.shape
+    np.testing.assert_allclose(vn, vp, rtol=2e-5, atol=1e-9, equal_nan=True)
+
+
 @pytest.mark.parametrize("C_rate", [2.0, 0.5])
 def test_cpp_matches_fortran_corrected(cpp_exe, fortran_exe, run_native, C_rate):
     """The two compiled programs implement identical arithmetic, so even corrected runs match exactly."""
