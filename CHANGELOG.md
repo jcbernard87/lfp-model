@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Particle models share their code (Python, internal):** the crystal and agglomerate models use one condensed Newton iteration (`particles.py`), and every output table is written by one function. Output files are unchanged.
 - **Fix (Python):** a run stopped by `max_steps` ends with a row of its last state, like every other exit. Before, the last steps since the last row were missing, and the final profile belonged to no row.
 - **`pivot` (Python):** `run(p, pivot=...)` is an error in corrected mode, which always uses partial pivoting and ignored it.
 - **Default input in the package (Python):** `python -m lfp_model` without an input file works from an installed package too; before, only from a source checkout.
