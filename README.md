@@ -53,7 +53,7 @@ t_h, volts = r.array[:, 0], r.array[:, 1]
 
 ## Input
 
-One Fortran-namelist file, [`input/default.nml`](input/default.nml), holds every parameter: geometry, electrolyte, active material, operation, numerics and output. [docs/parameters.md](docs/parameters.md) lists each parameter with its unit and origin. The Fortran program reads the file natively; the C++ and Python implementations parse the same format.
+One Fortran-namelist file, [`input/default.nml`](input/default.nml), holds every parameter: geometry, electrolyte, active material, operation, numerics and output. [docs/parameters.md](docs/parameters.md) lists each parameter with its unit and origin. The Fortran program reads the file natively; the C++ and Python implementations parse the same format. All three stop with a message if the file holds an unknown or repeated name, a wrong kind of value, or anything else that is not a closed group of `name = value` entries.
 
 To use measured electrolyte properties (diffusivity, conductivity, transference number and thermodynamic factor against concentration), name a table in the `&electrolyte` group. Two for LiPF₆ are in [`input/electrolytes/`](input/electrolytes); [docs/model.md](docs/model.md) section 14 gives the equations and the format:
 

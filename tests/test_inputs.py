@@ -45,25 +45,66 @@ BAD = [
     ("&cellz\n  nj = 30\n/\n", "unknown namelist group &cellz"),
     ("&numerics\n  nj = 30\n/\n", ("nj", "&numerics")),                       # a name in the wrong group
     ("&cell\n  nj = 30\n/\n&cell\n  nj = 40\n/\n", "namelist group &cell appears twice"),
+    ("&cell\n  nj = 50.7\n/\n", "integer"),                                     # was cut to 50
+    ("&cell\n  nj = '30'\n/\n", "integer"),
+    ("&cell\n  eps = 0.4\n", "&cell has no closing /"),                         # left eps at its default
+    ("&cell\n  eps = 0.4 0.9\n/\n", "&cell: expected name = value"),            # kept 0.4
+    ("&cell\n  eps = , nj = 30\n/\n", "&cell: expected name = value"),
+    ("&cell\n  eps = 0.4, EPS = 0.5\n/\n", "'eps' appears twice in &cell"),     # kept the last
+    ("&cell\n  eps = nan\n/\n", "'eps' must be a finite number"),
+    ("&cell\n  eps = 1e999\n/\n", "'eps' must be a finite number"),
+    ("&numerics\n  mode = corrected\n/\n", "corrected"),                       # no quotes
+    ("cell\n  nj = 30\n/\n", "text outside a namelist group"),                 # no &
 ]
+BAD_STEPS = [("cc C=1 C=2", "appears twice"), ("cv V=nan t=60", "bad number"), ("cc C=1x", "bad number"),
+             ("rest t=1e999", "bad number")]
+
+
+def _bad_nml(text, tmp_path):
+    nml = tmp_path / "bad.nml"
+    nml.write_text(text + "&output\n  file = 'out.txt'\n/\n")
+    return nml
+
+
+def _stops(exe, nml, msgs):
+    r = subprocess.run([str(exe), str(nml)], cwd=nml.parent, capture_output=True, text=True)
+    return r.returncode != 0 and all(m in r.stdout + r.stderr for m in msgs), r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("text,msg", BAD)
-def test_programs_reject_bad_groups(text, msg, fortran_exe, cpp_exe, tmp_path):
-    """An unknown group, a name in the wrong group and a repeated group stop every implementation with a
-    message naming the problem. The Fortran and C++ programs skipped unknown groups silently, the C++ program
-    accepted a name in any group, and a repeated group was read three ways (Fortran first, C++ merged, Python
-    last)."""
+def test_python_rejects_bad_input(text, msg, tmp_path):
     from lfp_model.namelist import load
-    nml = tmp_path / "bad.nml"
-    nml.write_text(text + "&output\n  file = 'out.txt'\n/\n")
-    msgs = msg if isinstance(msg, tuple) else (msg,)
-    for exe in (fortran_exe, cpp_exe):
-        r = subprocess.run([str(exe), str(nml)], cwd=tmp_path, capture_output=True, text=True)
-        assert r.returncode != 0 and all(m in r.stdout + r.stderr for m in msgs), (exe, r.stdout + r.stderr)
     with pytest.raises(ValueError) as err:
-        load(nml)
-    assert all(m in str(err.value) for m in msgs), str(err.value)
+        load(_bad_nml(text, tmp_path))
+    assert all(m in str(err.value) for m in (msg if isinstance(msg, tuple) else (msg,))), str(err.value)
+
+
+@pytest.mark.parametrize("text,msg", BAD)
+def test_programs_reject_bad_input(text, msg, fortran_exe, cpp_exe, tmp_path):
+    """A typing mistake in the input file stops every implementation with a message naming the problem; most were
+    skipped silently, or read differently by the three."""
+    nml = _bad_nml(text, tmp_path)
+    # a wrong type is found by the Fortran library, whose message names the group but not the type
+    for exe in (fortran_exe, cpp_exe):
+        want = "&cell" if msg == "integer" and exe == fortran_exe else msg
+        ok, out = _stops(exe, nml, want if isinstance(want, tuple) else (want,))
+        assert ok, (exe, out)
+
+
+@pytest.mark.parametrize("steps,msg", BAD_STEPS)
+def test_python_rejects_bad_protocols(steps, msg):
+    from lfp_model.params import Params
+    from lfp_model.protocol import parse
+    with pytest.raises(ValueError, match=msg):
+        parse(steps, Params(mode="corrected"))
+
+
+@pytest.mark.parametrize("steps,msg", BAD_STEPS)
+def test_programs_reject_bad_protocols(steps, msg, fortran_exe, cpp_exe, tmp_path):
+    nml = _bad_nml(f"&numerics\n  mode = 'corrected'\n/\n&protocol\n  steps = '{steps}'\n/\n", tmp_path)
+    for exe in (fortran_exe, cpp_exe):
+        ok, out = _stops(exe, nml, (msg,))
+        assert ok, (exe, out)
 
 
 def test_a_quoted_path_with_slashes_is_one_value(fortran_exe, cpp_exe, tmp_path):
