@@ -19,7 +19,8 @@ from . import kinetics
 from .crystal import CrystalState
 from .model import Assembler, C, CS, P1, P2
 from .params import Params, f32
-from .driver import limit_reason, run_protocol
+from .driver import run_protocol
+
 HEADER = ("State", "Time", "Voltage", "Equivalence", "Anode_Eta", "anode_exchange_c", "Edge_c0")
 UNITS = ("CDR", "hours", "Volts", "electron_equivs", "mV", "mA/cm2", "mol/cm3")
 HEADER_EXTRA = ("Current", "Step", "Li_Nernst")   # corrected mode only
@@ -27,31 +28,6 @@ UNITS_EXTRA = ("mA/cm2", "#", "mV")
 # crystal model only: surface and volume-mean theta of the crystals next to the separator and the collector
 HEADER_CRYSTAL = ("Th_surf_sep", "Th_mean_sep", "Th_surf_col", "Th_mean_col")
 UNITS_CRYSTAL = ("-", "-", "-", "-")
-
-
-def _fmt_fixed(v: float) -> str:
-    return f"{'NaN':>12}" if math.isnan(v) else f"{v:12.5f}"
-
-
-def _fmt_sci(v: float) -> str:
-    return f"{'NaN':>15}" if math.isnan(v) else f"{v:15.5E}"
-
-
-def format_header(extended: bool = False, crystal: bool = False) -> str:
-    def row(cols):
-        # Fortran A<w> right-justifies shorter strings and keeps the leftmost w characters of longer ones
-        return (f"{cols[0][:5]:>5} " + " ".join(f"{c[:12]:>12}" for c in cols[1:3]) + " "
-                + " ".join(f"{c[:15]:>15}" for c in cols[3:]))
-    h, u = (HEADER + HEADER_EXTRA, UNITS + UNITS_EXTRA) if extended else (HEADER, UNITS)
-    if crystal:
-        h, u = h + HEADER_CRYSTAL, u + UNITS_CRYSTAL
-    return row(h) + "\n" + row(u) + "\n"
-
-
-def format_row(state: str, values) -> str:
-    t, v, *rest = values
-    cols = [f"{x:15d}" if isinstance(x, int) else _fmt_sci(x) for x in rest]
-    return f"{state:>5} {_fmt_fixed(t)} {_fmt_fixed(v)} " + " ".join(cols) + "\n"
 
 
 @dataclass
@@ -70,19 +46,16 @@ class Result:
         return np.array([r[1:] for r in self.rows], dtype=float)
 
     def write(self, path) -> None:
+        from . import output
+        n = len(self.rows[0]) if self.rows else len(HEADER)
+        header = (HEADER + HEADER_EXTRA + HEADER_CRYSTAL)[:n]
+        units = (UNITS + UNITS_EXTRA + UNITS_CRYSTAL)[:n]
+        keep = range(n)
+        if self.columns:
+            chosen = output.choose(header[1:], self.columns, "output column")
+            keep = [0, 1] + [header.index(c) for c in chosen if c != "Time"]       # the state and time always
         with open(path, "w") as fh:
-            n = len(self.rows[0]) if self.rows else 0
-            if self.columns:
-                from . import output
-                header = (HEADER + HEADER_EXTRA + (HEADER_CRYSTAL if n > 10 else ()))[:n]
-                units = (UNITS + UNITS_EXTRA + (UNITS_CRYSTAL if n > 10 else ()))[:n]
-                chosen = output.choose(header[1:], self.columns, "output column")
-                keep = [0, 1] + [header.index(c) for c in chosen if c != "Time"]   # the state and time always
-                output.write_table(fh, header, units, self.rows, keep)
-                return
-            fh.write(format_header(extended=n > 7, crystal=n > 10))
-            for r in self.rows:
-                fh.write(format_row(r[0], r[1:]))
+            output.write_table(fh, header, units, self.rows, keep)
 
     def write_profiles(self, path) -> None:
         from . import output
@@ -264,12 +237,8 @@ class Stepper:
         self.profiles, self.n_rows, self.last_profiled = [], 0, -1
         self.profile_times = output.times(p.profile_times) if p.profile_file else []
         self.c_top = 0.0                         # the highest electrolyte concentration in the output rows
-        self.profile_vars = output.choose(self.profile_names(), p.profile_vars, "profile variable") \
-            if p.profile_file else []
-
-    def profile_names(self):
-        crystal = hasattr(self.model, "cm") or hasattr(self.model, "dV")
-        return ["c", "phi1", "phi2", "theta"] + (["theta_surf"] if crystal else [])
+        names = ["c", "phi1", "phi2", *self.model.theta_names]
+        self.profile_vars = output.choose(names, p.profile_vars, "profile variable") if p.profile_file else []
 
     def profile(self, c, I):
         """x [um] and the profile variables at every electrode node."""
@@ -282,11 +251,9 @@ class Stepper:
         phi1 = el[:, 1] - shift
         phi1[:s] = np.nan
         vals["phi1"] = phi1
-        if hasattr(c, "xc") or hasattr(c, "ca"):
-            th = m.cs(c) / m.cs_max
-            w = m.cm.V / m.cm.V.sum() if hasattr(c, "xc") else m.dV / m.dV.sum()
+        if "theta_surf" in m.theta_names:
             mean, surf = nan.copy(), nan.copy()
-            mean[m.nodes], surf[m.nodes] = th @ w, th[:, -1]
+            surf[m.nodes], mean[m.nodes] = m.theta_summary(c)
             vals["theta"], vals["theta_surf"] = mean, surf
         else:
             th = 1.0 / (1.0 + np.exp(-el[:, 3]))
@@ -314,85 +281,35 @@ class Stepper:
     def newton_step(self, c, h, I):
         return self.model.newton_step(c, h, I, backend=self.backend)
 
-    # ---- restart files (lfp_model.restart) ----
-    def restart_arrays(self, c):
-        if hasattr(c, "xc"):
-            return [("c", c.x), ("xc", c.xc)]
-        if hasattr(c, "ca"):
-            return [("c", c.c), ("xc", c.ca.reshape(c.ca.shape[0], -1))]
-        return [("c", c)]
+    def flat(self, c):
+        return self.model.flat(c)
 
-    def restart_shapes(self):
-        return {name: a.shape for name, a in self.restart_arrays(self.model.initial_state())}
+    def finite(self, c):
+        return self.model.is_finite(c)
 
-    def from_restart(self, arrays):
-        st = self.model.initial_state()
-        if hasattr(st, "xc"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].copy())
-        if hasattr(st, "ca"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].reshape(st.ca.shape).copy())
-        return arrays["c"].copy()
-
-    @staticmethod
-    def flat(c):
-        """The state as one vector, for the adaptive driver's error estimate."""
-        if hasattr(c, "xc"):
-            return np.concatenate((c.x.ravel(), c.xc.ravel()))
-        if hasattr(c, "ca"):
-            return np.concatenate((c.c.ravel(), c.ca.ravel()))
-        return c.ravel()
+    def limit_reason(self, c):
+        return self.model.limit_reason(c)
 
     def voltage(self, c, I):
         return cell_voltage(self.p, self.model.electrode(c), I)
 
     def row(self, t, c, mAhg, I, k):
         self._record_profile(t, c, I)
-        self.c_top = max(self.c_top, self.highest_conc(c))
-        r = _row(self.p, t, self.model.electrode(c), mAhg, I, k)
-        if hasattr(c, "xc"):                     # crystal model: theta at the first and last crystal
-            m = self.model
-            th = m.cs(c) / m.cs_max
-            w = m.cm.V / m.cm.V.sum()
-            r = r + (float(th[0, -1]), float(th[0] @ w), float(th[-1, -1]), float(th[-1] @ w))
-        elif hasattr(c, "ca"):                   # agglomerate model: theta at the first and last agglomerate
-            m = self.model
-            th = m.cs(c) / m.cs_max
-            w = m.dV / m.dV.sum()
-            r = r + (float(th[0, -1]), float(th[0] @ w), float(th[-1, -1]), float(th[-1] @ w))
-        return r
-
-    def highest_conc(self, c):
-        """The highest electrolyte concentration [mol/cm3], the agglomerates' pores included."""
-        u = float(self.model.electrode(c)[:, 0].max())
-        if hasattr(c, "ca"):
-            u = max(u, float(c.ca[..., 0].max()))
-        return self.p.c_bulk * math.exp(u)
-
-    def finite(self, c):
-        if hasattr(c, "xc"):
-            return bool(np.all(np.isfinite(c.x)) and np.all(np.isfinite(c.xc)))
-        if hasattr(c, "ca"):
-            return bool(np.all(np.isfinite(c.c)) and np.all(np.isfinite(c.ca)))
-        return bool(np.all(np.isfinite(c)))
-
-    def limit_reason(self, x):
-        if hasattr(self.model, "limit_reason"):
-            return self.model.limit_reason(x)
-        s = self.model.mesh.s
-        th = self.model.cs(x)[s:] / self.model.cs_max
-        return limit_reason(float(self.model.conc(x).min()), self.p.c_bulk, float(th.min()), float(th.max()))
+        self.c_top = max(self.c_top, self.model.highest_conc(c))
+        return _row(self.p, t, self.model.electrode(c), mAhg, I, k) + self.model.theta_columns(c)
 
 
 def _run_protocol(p: Params, *, backend: str, max_steps: Optional[int]) -> Result:
     from . import restart
     stepper = Stepper(p, backend=backend)
+    model = stepper.model
     start = None
     if p.restart_read:
-        r = restart.read(p.restart_read, p.particle_model, stepper.restart_shapes())
-        start = (stepper.from_restart(r["arrays"]), r["t"], r["mAhg"], r["I"])
+        r = restart.read(p.restart_read, p.particle_model, {k: a.shape for k, a in model.pack(model.initial_state())})
+        start = (model.unpack(r["arrays"]), r["t"], r["mAhg"], r["I"])
     res = run_protocol(stepper, max_steps=max_steps, result=Result(), start=start)
     res.columns = p.columns
-    table = getattr(stepper.model.tr, "table", None)
+    table = getattr(model.tr, "table", None)
     if table is not None and stepper.c_top > table.c[-1]:
         warnings.warn(f"the electrolyte concentration reached {stepper.c_top:.3E} mol/cm3, above the last row of "
                       f"{p.electrolyte_file} ({table.c[-1]:.3E}): its last values were used there", stacklevel=2)
@@ -405,5 +322,5 @@ def _run_protocol(p: Params, *, backend: str, max_steps: Optional[int]) -> Resul
         res.write_profiles(p.profile_file)
     if p.restart_write:
         t, mAhg, I = res.end
-        restart.write(p.restart_write, p.particle_model, t, mAhg, I, stepper.restart_arrays(res.final_state))
+        restart.write(p.restart_write, p.particle_model, t, mAhg, I, model.pack(res.final_state))
     return res

@@ -19,19 +19,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
 
 import numpy as np
 
-import bandsolver
-
 from . import kinetics
-from .driver import SolverFailure, limit_reason
+from .driver import limit_reason
 from .electrolyte import make_transport
-from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, bounded, converged, equilibrate,
-                      logit, physical_update, sigmoid)
+from .logcore import N, P1, P2, S, U, Electrode, LogKinetics, logit, physical_update, sigmoid
 from .model import make_mesh
 from .params import Params
+from .particles import CondensedModel
 
 
 @dataclass
@@ -43,8 +40,10 @@ class AggState:
         return AggState(self.c.copy(), self.ca.copy())
 
 
-class AgglomerateModel:
+class AgglomerateModel(CondensedModel):
     """Residuals, Jacobians and the condensed Newton step of the agglomerate model."""
+
+    particle = "agglomerate"
 
     def __init__(self, p: Params):
         if p.particle_model != "agglomerate":
@@ -78,6 +77,7 @@ class AgglomerateModel:
         r_W[0] = r_E[0] = 0.0
         r_W[-1] = r_E[-1] = p.R_agg
         self.dV = 4.0 * math.pi / 3.0 * (r_E ** 3 - r_W ** 3)
+        self.weights = self.dV / self.dV.sum()
         tau = p.tau_agg if p.tau_agg > 0 else p.eps_agg ** -0.5
         sig = p.sigma_agg if p.sigma_agg > 0 else p.sigma
         self.a_g = p.eps_agg / tau / a_h                     # per agglomerate face
@@ -97,12 +97,19 @@ class AgglomerateModel:
         ca[..., S] = logit(p.cs_init / self.cs_max)
         return AggState(c, ca)
 
-    def electrode(self, st: AggState) -> np.ndarray:
-        return st.c
+    def arrays(self, st: AggState):
+        return st.c, st.ca
+
+    def state(self, c, ca):
+        return AggState(c, ca)
 
     def conc(self, st: AggState):
         """Electrolyte concentration [mol/cm3] of the electrode (nj,)."""
         return self.p.c_bulk * np.exp(st.c[:, U])
+
+    def highest_conc(self, st: AggState) -> float:
+        """As in the base class, the agglomerates' pores included."""
+        return max(super().highest_conc(st), self.p.c_bulk * math.exp(float(st.ca[..., U].max())))
 
     def cs(self, st: AggState) -> np.ndarray:
         """Crystal concentrations [mol/cm3] (nl, nja)."""
@@ -164,60 +171,21 @@ class AgglomerateModel:
         Ra = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])[0]
         return Re, Ra
 
-    def newton_step(self, old: AggState, dt: float, I: float, *, backend: str = "fortran",
-                    start: Optional[AggState] = None, history: Optional[list] = None) -> AggState:
-        """One backward-Euler step from `old`, solved by the condensed Newton iteration."""
-        p = self.p
-        nl, na = self.nl, p.nja
-        st = (start or old).copy()
+    def linearize(self, st: AggState, old: AggState, dt, I):
+        """The electrode with the agglomerates' sources R_e + w q, and the agglomerates (CondensedModel)."""
+        Ra, Aa, Ba, Da = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])
+        rhs = np.zeros((4, *Ra.shape))
+        rhs[0] = -Ra
+        for k, col in enumerate((U, P1, P2), start=1):
+            rhs[k, :, -1, col] = 1.0
+        Re, Ae, Be, De = self.el.residual_and_blocks(st.c, old.c, dt, I)
+        q, Jq = self.surface_flux(st.ca)
         w = self.s_agg * self.mesh.dx[self.nodes]
-        prev = math.inf
-        for _ in range(p.newton_max_iter):
-            # agglomerates: factor once (all stacked); solve for the update and the three surface responses
-            Ra, Aa, Ba, Da = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])
-            rhs = np.zeros((4, nl, na, N))
-            rhs[0] = -Ra
-            for k, col in enumerate((U, P1, P2), start=1):
-                rhs[k, :, na - 1, col] = 1.0
-            Aa, Ba, Da, *r = equilibrate(Aa, Ba, Da, *rhs)
-            try:
-                fac = bandsolver.factor(Aa.reshape(-1, N, N), Ba.reshape(-1, N, N), Da.reshape(-1, N, N),
-                                        backend=backend)
-                sol = [fac.solve(rk.reshape(-1, N)).reshape(nl, na, N) for rk in r]
-            except (bandsolver.NonFiniteError, bandsolver.SingularBlockError) as e:
-                raise SolverFailure(f"agglomerate solve: {e}") from e
-            dxa0 = sol[0]
-            Z = np.stack(sol[1:], axis=-1)       # (nl, na, 4, 3): response to the electrode's u, phi1, phi2
-            # electrode, with the condensed agglomerate sources: R_e + w q, linearized in the agglomerates
-            Re, Ae, Be, De = self.el.residual_and_blocks(st.c, old.c, dt, I)
-            q, Jq = self.surface_flux(st.ca)
-            Re[self.nodes, :3] += w[:, None] * q
-            Jf = Jq.reshape(nl, 3, 2 * N)
-            Be[self.nodes, :3, :3] += w[:, None, None] * np.einsum("lrk,lkc->lrc", Jf,
-                                                                    Z[:, na - 2:].reshape(nl, 2 * N, 3))
-            G = -Re
-            G[self.nodes, :3] -= w[:, None] * np.einsum("lrk,lk->lr", Jf, dxa0[:, na - 2:].reshape(nl, 2 * N))
-            Ae, Be, De, G = equilibrate(Ae, Be, De, G)
-            try:
-                dce = bandsolver.solve(Ae, Be, De, G, backend=backend)
-            except (bandsolver.NonFiniteError, bandsolver.SingularBlockError) as e:
-                raise SolverFailure(f"electrode solve: {e}") from e
-            dca = dxa0 + np.einsum("lnkc,lc->lnk", Z, dce[self.nodes, :3])
-            lam = bounded((dce, dca))
-            # divergence is judged on the damped electrode update: near theta = 0 or 1 a linearized log-odds
-            # update of the agglomerates is legitimately huge, and through the condensation it also inflates
-            # the undamped electrode update; `bounded` scales both down
-            raw = lam * float(np.max(np.abs(dce)))
-            st = AggState(st.c + lam * dce, st.ca + lam * dca)
-            upd = max(physical_update(st.c, dce, frozen_s=True), physical_update(st.ca, dca))
-            if history is not None:
-                history.append(upd)
-            if not math.isfinite(raw) or raw > DIVERGED:
-                break
-            if lam == 1.0 and converged(upd, prev, p.newton_tol):
-                return st
-            prev = upd
-        raise SolverFailure("Newton did not converge")
+        Re[self.nodes, :3] += w[:, None] * q
+        return (Re, Ae, Be, De), (Aa, Ba, Da, rhs), (w, Jq.reshape(self.nl, 3, 2 * N))
+
+    def update_size(self, st: AggState, dx):
+        return max(physical_update(st.c, dx[0], frozen_s=True), physical_update(st.ca, dx[1]))
 
     def limit_reason(self, st: AggState):
         c_min = min(float(self.conc(st).min()), float((self.p.c_bulk * np.exp(st.ca[..., U])).min()))
