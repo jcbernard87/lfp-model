@@ -236,7 +236,7 @@ s_agg = 3 v_agg/R_agg is the agglomerate surface per electrode volume, with v_ag
 | Φ₂ | Σ A i₂ = +a_x i_n ΔV |
 | c_s | (1−ε_agg) ∂c_s/∂t = −a_x i_n/F, at every node |
 
-- The pores carry the electrode's electrolyte: N₊ and i₂ are the full dilute-solution expressions with D₊, D₋ scaled by ε_agg/τ_agg, τ_agg = ε_agg^−½.
+- The pores carry the electrode's electrolyte: N₊ and i₂ are the electrode's full transport expressions (dilute, or those of §14 with `electrolyte_file`) with the properties scaled by ε_agg/τ_agg, τ_agg = ε_agg^−½.
 - a_x = 3(1−ε_agg)/R_p: the agglomerates are made of uniform crystals of radius `R_p`.
 - Butler–Volmer kinetics use the crystal θ, the local pore electrolyte and the local potentials, as in §10 (OCP fit with its tails and Nernst term).
 - **Center:** zero gradient of c, Φ₁ and Φ₂.
@@ -255,3 +255,41 @@ The result is the Newton step of the full two-scale system: it converges quadrat
 **Uniform limit.** With fast transport and conduction inside the agglomerates and a vanishing pore volume (whose electrolyte the uniform model does not have), the model becomes the uniform-particle model: at 5C the voltage difference is 2 × 10⁻⁹ V at ε_agg = 10⁻⁶ and 5 × 10⁻¹² V at 10⁻⁸. With the default agglomerates (5 µm, ε_agg = 0.2) the voltage stays within 0.4 mV of the uniform model's at 5C; a poorly conducting agglomerate solid (σ_agg = 10⁻⁶ S/cm) costs 39 mV.
 
 **Relaxation.** On the flat LiFePO₄ plateau, crystals at different θ inside an agglomerate are at nearly the same potential, so a θ spread left by a discharge does not relax during a rest (the pore electrolyte does); NMC111's sloped OCP relaxes it.
+
+## 14. Concentrated-solution electrolyte (corrected mode, `electrolyte_file`)
+
+By default the electrolyte is an ideal dilute salt: D and t₊ are constant and the conductivity follows from them (Nernst–Einstein), 20 mS/cm at 1 M with the default values. Measured conductivities of LiPF₆ in carbonates are about half of that. With `electrolyte_file` in `&electrolyte` the properties come from a table instead, and `D` and `t_plus` are not used.
+
+**Equations** (binary 1:1 salt, solvent velocity neglected). With χ = 1 + dln f/dln c the thermodynamic factor and i the ionic current density in the pores:
+
+  N₊ = −D ∇c + t₊ i/F,  N₋ = −D ∇c − (1 − t₊) i/F
+  i = −κ ∇Φ₂ + κ (RT/F) [2(1 − t₊)χ − 1] ∇ln c
+
+Φ₂ is defined as the potential measured with a lithium reference electrode minus (RT/F)·ln(c/c_bulk). For an ideal salt that is the electrostatic potential of §10. With this definition the Nernst terms of the OCP (D-14) and of the foil (D-15), and all of the kinetics, stay as they are. The effective properties in the pores are the table's times ε/τ, as for D₊ and D₋.
+
+**Fluxes.** Let Λ = κRT/(F²c), P₊ = t₊Λ and P₋ = (1 − t₊)Λ. Each ion's flux is that of an ideal ion with diffusivity P, by exponential fitting (§10), plus the rest of its diffusion, −E ∇c, by central differences:
+
+  E₊ = D − 2t₊(1 − t₊)χΛ,  E₋ = D − 2(1 − t₊)Λ[1 − (1 − t₊)χ]
+
+For an ideal dilute salt E₊ = E₋ = 0 and the scheme is that of §10. (Putting all of the cation's diffusion into the exponential fitting would fail: its effective diffusivity P₊ + E₊ is negative for the Valøen–Reimers electrolyte above about 1.5 M.) The properties on a face are those at the mean of ln c of its two nodes. The background conductivity κ_bg is added as in §10.
+
+**The table** is a text file with one row per concentration, in increasing order, and at least two rows. The columns are separated by blanks or tabs, not commas, and exponents are written with e (`1e-6`). Blank lines and lines that start with `#` or `!` are skipped.
+
+| Column | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Quantity | c | D | κ | t₊ | 1 + dln f/dln c |
+| Unit | mol/cm³ | cm²/s | S/cm | – (between 0 and 1) | – |
+
+- D is the salt diffusivity with respect to concentration, the thermodynamic factor included, as in most published fits.
+- Between the rows D, κ/c, t₊ and χ are interpolated in ln c with monotone cubics (PCHIP), which do not overshoot.
+- Outside the rows the end values of D, κ/c, t₊ and χ are held. Below the first row the conductivity is then proportional to c, as in a dilute solution. A run whose output rows pass the last row prints a warning: the salt may be beyond its solubility there, and the result is an extrapolation.
+- The path is relative to the directory the program runs in. The temperature `T` does not change the table's values.
+
+**Tables provided** in [`input/electrolytes/`](../input/electrolytes), both at 25 °C, written by [`scripts/make_electrolytes.py`](../scripts/make_electrolytes.py):
+
+| File | Electrolyte | Properties | Rows up to |
+|---|---|---|---|
+| `LiPF6_PC-EC-DMC_Valoen2005.dat` | LiPF₆ in PC/EC/DMC | the fits of Valøen and Reimers, *J. Electrochem. Soc.* 152, A882 (2005), for all four | 3 M |
+| `LiPF6_EC-EMC_Chen2020.dat` | LiPF₆ in EC:EMC 3:7 | as used by Chen et al., *J. Electrochem. Soc.* 167, 080534 (2020): D and κ of Nyman et al., *Electrochim. Acta* 53, 6356 (2008), constant t₊ = 0.2594 and χ = 1 | 2 M |
+
+The coefficients were checked against their use in other open codes (PyBaMM for D and κ of both; MPET for all four of Valøen–Reimers), not against the papers. Nyman's own concentration-dependent t₊ and χ are not included.

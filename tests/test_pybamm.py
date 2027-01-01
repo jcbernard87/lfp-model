@@ -62,6 +62,20 @@ def test_mapping_foil_and_electrolyte(mapped, c):
     assert pv.evaluate(lp.chi(ce, lp.T_ref)) == pytest.approx((tr.Dm - tr.Dp) / (tr.Dm + tr.Dp) + 1.0, rel=1e-12)
 
 
+@pytest.mark.parametrize("c", [0.02e-3, 0.3e-3, 1.0e-3, 1.7e-3, 2.5e-3])
+@pytest.mark.parametrize("name", ["VALOEN", "CHEN"])
+def test_mapping_electrolyte_tables(name, c):
+    """PyBaMM's own published fits are what lfp-model reads from its tables (2.5 mol/l is above Chen's last row)."""
+    from benchmarks import pybamm_dfn
+    p = Params(mode="corrected", electrolyte_file=getattr(pybamm_dfn, name))
+    pv, lp = pybamm_dfn.pybamm_parameters(p), pybamm.LithiumIonParameters(pybamm_dfn.OPTIONS)
+    (D, L, t, chi), _ = LogModel(p).tr.table(np.log(c))
+    c_e, T = c * 1.0e6, lp.T_ref
+    assert _in_a_run(pv, lp.D_e(Y0, T), c_e) == pytest.approx(D * 1.0e-4, rel=1e-4)
+    assert _in_a_run(pv, lp.kappa_e(Y0, T), c_e) == pytest.approx((L * c + p.kappa_bg) * 100.0, rel=1e-4)
+    assert _in_a_run(pv, lp.chi(Y0, T), c_e) == pytest.approx(2.0 * (1.0 - t) * chi, rel=1e-4)
+
+
 def test_mapping_scales(mapped):
     """The same RT/F, capacity per electrode volume, applied current and effective transport."""
     p, pv, lp = mapped
@@ -108,7 +122,8 @@ def test_a_run_that_stops_early_is_an_error(code):
 
 
 # Largest voltage difference allowed between the codes [V]
-MAX_DV = {"24um_0.5C": 5.0e-6, "24um_1C": 5.0e-6, "24um_2C": 5.0e-6, "24um_5C": 5.0e-6, "100um_15C": 1.0e-4}
+MAX_DV = {"24um_0.5C": 5.0e-6, "24um_1C": 5.0e-6, "24um_2C": 5.0e-6, "24um_5C": 5.0e-6, "100um_15C": 1.0e-4,
+          "24um_5C_Valoen": 5.0e-6, "24um_5C_Chen": 5.0e-6, "100um_4C_Valoen": 1.0e-4, "100um_10C_Chen": 1.0e-4}
 
 
 def test_every_case_is_tested():
@@ -122,8 +137,8 @@ def test_agreement(name):
     from benchmarks.pybamm_dfn import CASES as cells
     from benchmarks.pybamm_dfn import LEVELS, compare, run_lfp, run_pybamm
     p = cells[name]
-    lfp = [run_lfp(p, r) for r in LEVELS[name]]
-    pb = [run_pybamm(p, r) for r in LEVELS[name]]
+    lfp = [run_lfp(p, r) for r in LEVELS[name][0]]
+    pb = [run_pybamm(p, r) for r in LEVELS[name][1]]
     for coarse, fine in (lfp, pb):
         d = compare(coarse, fine)
         assert d.max_dv < 1.0e-4 and abs(d.d_capacity) < 1.0e-3, d

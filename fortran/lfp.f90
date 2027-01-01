@@ -60,7 +60,8 @@ program lfp
 
     namelist /cell/ L_cath_um, L_sep, nj, sep_node, eps, eps_AM, f_AM, eps_sep, tau_sep, bruggeman, nj_crystal
     real(dp) :: kappa_bg = 1.0e-8_dp                   ! corrected: background (solvent) ionic conductivity [S/cm]
-    namelist /electrolyte/ D, t_plus, c_bulk, z_plus, z_minus, kappa_bg
+    character(len=512) :: electrolyte_file = ''        ! corrected: table of D, kappa, t+, thermodynamic factor ('' = D, t_plus)
+    namelist /electrolyte/ D, t_plus, c_bulk, z_plus, z_minus, kappa_bg, electrolyte_file
     namelist /active/ sigma, M, rho, Q_th, R_p, k_rxn, alpha_a, alpha_c, k_Li, c_Li_ref, &
                       particle_model, crystal_shape, D_c
     namelist /constants/ R, T, F
@@ -77,6 +78,11 @@ program lfp
     logical  :: full_current
     real(dp) :: dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c
     real(dp) :: dplus, dminus                        ! ion diffusivities (corrected mode)
+    ! electrolyte table (docs/model.md section 14): ln c, the values D, kappa/c, t+, chi and their PCHIP slopes
+    logical  :: tabulated = .false.
+    integer  :: nt = 0
+    real(dp), allocatable :: tb_x(:), tb_y(:,:), tb_m(:,:)
+    real(dp) :: tb_top = 0.0_dp, c_top = 0.0_dp      ! last row's c; highest c in the output rows [mol/cm3]
     real(dp) :: L_cath                   ! cathode thickness [cm], from L_cath_um as in the original (24 * 1.0d-4)
     real(dp) :: mass_area, i_1C, vf_AM   ! vf_AM: active volume fraction (eps_AM or f_AM*(1-eps))
 
@@ -164,6 +170,10 @@ program lfp
         write(error_unit,'(A)') 'restart files need mode=''corrected'''
         error stop 2
     end if
+    if (faithful .and. len_trim(electrolyte_file) > 0) then
+        write(error_unit,'(A)') 'electrolyte_file needs mode=''corrected'''
+        error stop 2
+    end if
     if (faithful .and. (len_trim(columns) > 0 .or. len_trim(profile_file) > 0)) then
         write(error_unit,'(A)') 'columns and profiles need mode=''corrected'''
         error stop 2
@@ -180,6 +190,9 @@ program lfp
         call output_setup()
         call run_protocol()
         call output_finish()
+        if (tabulated .and. c_top > tb_top) write(error_unit,'(A,ES9.3,A,ES9.3,A)') &
+            'warning: the electrolyte concentration reached ', c_top, ' mol/cm3, above the last row of '// &
+            trim(electrolyte_file)//' (', tb_top, '): its last values were used there'
         if (len_trim(restart_write) > 0) call write_restart(trim(restart_write))
     end if
 
@@ -831,6 +844,7 @@ contains
         u_cat = d_cat/(R*T)
         u_an = d_an/(R*T)
         dplus = d_cat; dminus = d_an
+        if (len_trim(electrolyte_file) > 0 .and. .not. faithful) call read_electrolyte(trim(electrolyte_file))
         dcat_s = d_cat/tau_sep;    dan_s = d_an/tau_sep;    ucat_s = u_cat/tau_sep;    uan_s = u_an/tau_sep
         dcat_c = d_cat/tortuosity; dan_c = d_an/tortuosity; ucat_c = u_cat/tortuosity; uan_c = u_an/tortuosity
 
@@ -1053,6 +1067,10 @@ contains
         real(dp), intent(in) :: xa(NV), xb(NV), gf, gsf
         real(dp), intent(out) :: Fv(3), dFa(3,NV), dFb(3,NV)
         real(dp) :: ff, ca, cb, d, Bp, Bm, dBp, dBm, Np, Nm, dNp_dd, dNm_dd, kb
+        if (tabulated) then
+            call table_face(xa, xb, gf, gsf, Fv, dFa, dFb)
+            return
+        end if
         ff = F/(R*T)
         ca = c_bulk*exp(xa(IC)); cb = c_bulk*exp(xb(IC))
         d = ff*(xb(IP2) - xa(IP2))
@@ -1077,6 +1095,216 @@ contains
         dFa(3,IP2) = -F*ff*(dNp_dd - dNm_dd) + kb
         dFb(3,IP2) = F*ff*(dNp_dd - dNm_dd) - kb
     end subroutine sg_face
+
+    ! =============================== electrolyte table (docs/model.md section 14) ===============================
+    subroutine read_electrolyte(path)
+        !! Read the table (c, D, kappa, t+, thermodynamic factor per row; '#' and '!' start comment lines) and
+        !! compute the PCHIP slopes of D, kappa/c, t+ and the factor in ln c.
+        character(len=*), intent(in) :: path
+        character(len=1024) :: line
+        real(dp) :: row(5), last
+        real(dp), allocatable :: h(:), dl(:,:)
+        integer :: u, ios, pass, n, i, v, k
+        real(dp) :: w1, w2
+        open(newunit=u, file=path, status='old', action='read', iostat=ios)
+        if (ios /= 0) call restart_error('cannot read electrolyte_file '//path)
+        do pass = 1, 2                                  ! count and check the rows, then keep them
+            n = 0; last = 0.0_dp
+            do
+                read(u,'(A)', iostat=ios) line
+                if (ios /= 0) exit
+                do i = 1, len_trim(line)
+                    if (line(i:i) == achar(9) .or. line(i:i) == achar(13)) line(i:i) = ' '
+                end do
+                line = adjustl(line)
+                if (len_trim(line) == 0 .or. line(1:1) == '#' .or. line(1:1) == '!') cycle
+                n = n + 1
+                if (.not. five_numbers(line, row)) &
+                    call table_error(path, n, 'expected 5 numbers (c, D, kappa, t+, thermodynamic factor)')
+                do i = 1, 5
+                    if (i == 4) cycle
+                    if (.not. (row(i) > 0.0_dp .and. row(i) <= huge(1.0_dp))) &
+                        call table_error(path, n, 'c, D, kappa and the thermodynamic factor must be positive')
+                end do
+                if (.not. (row(4) > 0.0_dp .and. row(4) < 1.0_dp)) call table_error(path, n, 't+ must be between 0 and 1')
+                if (row(1) <= last) call table_error(path, n, 'c must increase')
+                last = row(1)
+                if (pass == 2) then
+                    tb_x(n) = log(row(1))
+                    tb_y(:,n) = [row(2), row(3)/row(1), row(4), row(5)]
+                end if
+            end do
+            if (n < 2) call restart_error(path//': a table needs at least 2 rows')
+            if (pass == 1) then
+                nt = n
+                allocate(tb_x(nt), tb_y(4,nt), tb_m(4,nt))
+                rewind(u)
+            end if
+        end do
+        close(u)
+        tb_top = last
+        allocate(h(nt-1), dl(4,nt-1))
+        do k = 1, nt - 1
+            h(k) = tb_x(k+1) - tb_x(k)
+            dl(:,k) = (tb_y(:,k+1) - tb_y(:,k))/h(k)
+        end do
+        tb_m = 0.0_dp
+        do v = 1, 4
+            if (nt == 2) then
+                tb_m(v,:) = dl(v,1)
+                cycle
+            end if
+            tb_m(v,1) = end_slope(h(1), h(2), dl(v,1), dl(v,2))
+            tb_m(v,nt) = end_slope(h(nt-1), h(nt-2), dl(v,nt-1), dl(v,nt-2))
+            do k = 2, nt - 1
+                if (dl(v,k-1)*dl(v,k) > 0.0_dp) then
+                    w1 = 2.0_dp*h(k) + h(k-1)
+                    w2 = h(k) + 2.0_dp*h(k-1)
+                    tb_m(v,k) = (w1 + w2)/(w1/dl(v,k-1) + w2/dl(v,k))
+                end if
+            end do
+        end do
+        tabulated = .true.
+    end subroutine read_electrolyte
+
+    logical function five_numbers(line, row)
+        !! Read exactly five numbers separated by blanks, as the Python and C++ programs do. A list-directed read of
+        !! the whole line would also take commas, empty cells, d exponents and trailing text.
+        character(len=*), intent(in) :: line
+        real(dp), intent(out) :: row(5)
+        character(len=len(line)+1) :: rest
+        integer :: v, i, k, ios
+        five_numbers = .false.
+        row = 0.0_dp
+        rest = line
+        do v = 1, 5
+            rest = adjustl(rest)
+            k = index(rest, ' ') - 1
+            if (k < 1) return
+            if (scan(rest(:k), ',;/*()''"dDqQ') > 0) return
+            do i = 2, k                                 ! 1.0-6 is a number to Fortran only
+                if (scan(rest(i:i), '+-') > 0 .and. scan(rest(i-1:i-1), 'eE') == 0) return
+            end do
+            read(rest(:k),*, iostat=ios) row(v)
+            if (ios /= 0) return
+            rest(:k) = ' '
+        end do
+        five_numbers = len_trim(rest) == 0
+    end function five_numbers
+
+    subroutine table_error(path, row, msg)
+        character(len=*), intent(in) :: path, msg
+        integer, intent(in) :: row
+        character(len=16) :: buf
+        write(buf,'(I0)') row
+        call restart_error(path//', row '//trim(buf)//': '//msg)
+    end subroutine table_error
+
+    pure real(dp) function end_slope(h0, h1, d0, d1)
+        !! PCHIP's one-sided slope at an end: h0, d0 of the end interval, h1, d1 of the next.
+        real(dp), intent(in) :: h0, h1, d0, d1
+        end_slope = ((2.0_dp*h0 + h1)*d0 - h0*d1)/(h0 + h1)
+        if (end_slope*d0 <= 0.0_dp) then
+            end_slope = 0.0_dp
+        else if (d0*d1 <= 0.0_dp .and. abs(end_slope) > 3.0_dp*abs(d0)) then
+            end_slope = 3.0_dp*d0
+        end if
+    end function end_slope
+
+    subroutine table_values(lnc, y, dy)
+        !! D, kappa/c, t+ and chi at ln c and their derivatives; the end values are held outside the rows.
+        real(dp), intent(in) :: lnc
+        real(dp), intent(out) :: y(4), dy(4)
+        real(dp) :: h, q, y0, y1, m0, m1, a2, a3
+        integer :: k, hi, mid, v
+        if (lnc <= tb_x(1)) then
+            y = tb_y(:,1); dy = 0.0_dp
+            return
+        else if (lnc >= tb_x(nt)) then
+            y = tb_y(:,nt); dy = 0.0_dp
+            return
+        end if
+        k = 1; hi = nt                                  ! tb_x(k) <= lnc < tb_x(hi)
+        do while (hi - k > 1)
+            mid = (k + hi)/2
+            if (tb_x(mid) <= lnc) then
+                k = mid
+            else
+                hi = mid
+            end if
+        end do
+        h = tb_x(k+1) - tb_x(k)
+        q = (lnc - tb_x(k))/h
+        do v = 1, 4
+            y0 = tb_y(v,k); y1 = tb_y(v,k+1)
+            m0 = h*tb_m(v,k); m1 = h*tb_m(v,k+1)
+            a2 = 3.0_dp*(y1 - y0) - 2.0_dp*m0 - m1
+            a3 = m0 + m1 - 2.0_dp*(y1 - y0)
+            y(v) = y0 + q*(m0 + q*(a2 + q*a3))
+            dy(v) = (m0 + q*(2.0_dp*a2 + 3.0_dp*q*a3))/h
+        end do
+    end subroutine table_values
+
+    subroutine table_face(xa, xb, gf, gsf, Fv, dFa, dFb)
+        !! sg_face for a concentrated solution: each ion is an ideal ion (Scharfetter-Gummel, diffusivity
+        !! Pp = t+ L or Pm = (1 - t+) L, L = kappa RT/(F^2 c)) plus the rest of its diffusion, -E grad(c), centred.
+        !! The properties are taken at the mean ln c.
+        real(dp), intent(in) :: xa(NV), xb(NV), gf, gsf
+        real(dp), intent(out) :: Fv(3), dFa(3,NV), dFb(3,NV)
+        real(dp) :: ff, ca, cb, dph, Bp, Bm, dBp, dBm, Np, Nm, dNp_dd, dNm_dd, kb, y(4), dy(4), cc, dcc
+        real(dp) :: L, dL, sa, dsa, w, dw, Pp, dPp, Pm, dPm, Ep, dEp, Em, dEm, Sp, Sm, qp, qm
+        ff = F/(R*T)
+        ca = c_bulk*exp(xa(IC)); cb = c_bulk*exp(xb(IC))
+        call table_values(log(c_bulk) + 0.5_dp*(xa(IC) + xb(IC)), y, dy)
+        cc = 1.0_dp/(F*ff)
+        L = y(2)*cc; dL = dy(2)*cc
+        sa = 1.0_dp - y(3); dsa = -dy(3)
+        w = sa*y(4); dw = dsa*y(4) + sa*dy(4)
+        Pp = y(3)*L; dPp = dy(3)*L + y(3)*dL
+        Pm = sa*L; dPm = dsa*L + sa*dL
+        Ep = y(1) - 2.0_dp*Pp*w; dEp = dy(1) - 2.0_dp*(dPp*w + Pp*dw)
+        Em = y(1) - 2.0_dp*Pm*(1.0_dp - w); dEm = dy(1) - 2.0_dp*(dPm*(1.0_dp - w) - Pm*dw)
+        dph = ff*(xb(IP2) - xa(IP2))
+        Bp = bern(dph); Bm = bern(-dph); dBp = bern_p(dph); dBm = bern_p(-dph)
+        Sp = Bp*ca - Bm*cb
+        Sm = Bm*ca - Bp*cb
+        dcc = ca - cb
+        Np = gf*(Pp*Sp + Ep*dcc)
+        Nm = gf*(Pm*Sm + Em*dcc)
+        qp = 0.5_dp*gf*(dPp*Sp + dEp*dcc)               ! through the properties
+        qm = 0.5_dp*gf*(dPm*Sm + dEm*dcc)
+        dNp_dd = gf*Pp*(dBp*ca + dBm*cb)
+        dNm_dd = gf*Pm*(-dBm*ca - dBp*cb)
+        kb = gf*kappa_bg
+        Fv(1) = Np
+        Fv(2) = -gsf*(xb(IP1) - xa(IP1))
+        Fv(3) = F*(Np - Nm) - kb*(xb(IP2) - xa(IP2))
+        dFa = 0.0_dp; dFb = 0.0_dp
+        dFa(1,IC) = gf*(Pp*Bp + Ep)*ca + qp
+        dFb(1,IC) = -gf*(Pp*Bm + Ep)*cb + qp
+        dFa(1,IP2) = -ff*dNp_dd
+        dFb(1,IP2) = ff*dNp_dd
+        dFa(2,IP1) = gsf
+        dFb(2,IP1) = -gsf
+        dFa(3,IC) = F*(dFa(1,IC) - gf*(Pm*Bm + Em)*ca - qm)
+        dFb(3,IC) = F*(dFb(1,IC) + gf*(Pm*Bp + Em)*cb - qm)
+        dFa(3,IP2) = -F*ff*(dNp_dd - dNm_dd) + kb
+        dFb(3,IP2) = F*ff*(dNp_dd - dNm_dd) - kb
+    end subroutine table_face
+
+    subroutine track_c()
+        !! Keep the highest electrolyte concentration of the output rows, the agglomerates' pores included.
+        integer :: j, l
+        do j = 1, nj
+            c_top = max(c_top, c_bulk*exp(c(IC,j)))
+        end do
+        if (.not. agglom) return
+        do l = 1, nl
+            do j = 1, nja
+                c_top = max(c_top, c_bulk*exp(xc(NV*(j-1) + IC, l)))
+            end do
+        end do
+    end subroutine track_c
 
     subroutine lel_assemble(x, xold, dt, Ia)
         !! Residual and blocks (A, B, Dm, G = -R) in the log variables, with the particles at nodes s..nj.
@@ -2177,6 +2405,7 @@ contains
         integer, intent(in) :: step
         real(dp) :: i0_li, eta, th(4), vals(13)
         character(len=1) :: st
+        if (tabulated) call track_c()
         if (use_columns) then
             st = 'R'
             if (i_app > 0) st = 'D'
