@@ -1323,6 +1323,765 @@ std::string fit(const std::string& s, int w) {  // Fortran A<w>: right-justify, 
     return std::string(w - t.size(), ' ') + t;
 }
 
+// ---- output tables ----
+struct Column {
+    const char *name, *unit;
+    int width;
+};
+const Column STATE = {"State", "CDR", 5};
+// the time series after the state; the first six are faithful mode's, the last four need crystals or agglomerates
+const std::vector<Column> COLUMNS = {
+    {"Time", "hours", 12}, {"Voltage", "Volts", 12}, {"Equivalence", "electron_equivs", 15}, {"Anode_Eta", "mV", 15},
+    {"anode_exchange_c", "mA/cm2", 15}, {"Edge_c0", "mol/cm3", 15}, {"Current", "mA/cm2", 15}, {"Step", "#", 15},
+    {"Li_Nernst", "mV", 15}, {"Th_surf_sep", "-", 15}, {"Th_mean_sep", "-", 15}, {"Th_surf_col", "-", 15},
+    {"Th_mean_col", "-", 15}};
+// the profile variables
+const std::vector<Column> PROFILE = {{"c", "mol/cm3", 15}, {"phi1", "V", 15}, {"phi2", "V", 15}, {"theta", "-", 15},
+                                     {"theta_surf", "-", 15}};
+
+void write_header(std::FILE* f, const std::vector<Column>& cols) {
+    std::string names, units;
+    for (const Column& c : cols) {
+        const char* gap = names.empty() ? "" : " ";
+        names += gap + fit(c.name, c.width);
+        units += gap + fit(c.unit, c.width);
+    }
+    std::fprintf(f, "%s\n%s\n", names.c_str(), units.c_str());
+}
+
+// which of the first n columns the text names (all of them if it is empty)
+std::vector<bool> chosen(const std::vector<Column>& cols, int n, const std::string& text, const char* what) {
+    std::vector<bool> on(cols.size(), false);
+    if (text.empty()) std::fill(on.begin(), on.begin() + n, true);
+    for (const auto& w : words_of(text)) {
+        bool found = false;
+        for (int k = 0; k < n; ++k)
+            if (lowered(w) == lowered(cols[k].name)) { on[k] = true; found = true; }
+        if (!found) throw std::runtime_error("unknown " + std::string(what) + " '" + w + "'");
+    }
+    return on;
+}
+
+// ---- the state of a run, and the lithium foil's potentials ----
+struct Cell {
+    Model& m;
+    const Params& p;
+    const int nj;
+    std::vector<double> c;                 // the electrode's unknowns (nj, NV)
+    std::vector<double> dc, A, B, Dm, G;   // work arrays of its linear system
+    double t = 0.0, mAhg = 0.0;
+
+    explicit Cell(Model& mm) : m(mm), p(mm.p), nj(p.nj), c(static_cast<std::size_t>(nj) * NV), dc(c.size(), 0.0),
+                               A(c.size() * NV), B(A.size()), Dm(A.size()), G(c.size()) {
+        const double th0 = p.cs_init / m.cs_max();
+        for (int j = 0; j < nj; ++j) {     // corrected mode: u = ln(c/c_bulk) and the particles' log-odds
+            c[j * NV + IC] = m.faithful ? p.c_bulk : 0.0;
+            c[j * NV + IP1] = p.phi1_init;
+            c[j * NV + IP2] = p.phi2_init;
+            c[j * NV + ICS] = m.faithful ? p.cs_init : std::log(th0 / (1.0 - th0));
+        }
+    }
+
+    // electrolyte concentration at the foil (corrected mode stores u = ln(c/c_bulk))
+    double c_foil() const { return m.faithful ? c[IC] : p.c_bulk * std::exp(c[IC]); }
+    double i0_li() const { return p.F * p.k_Li * std::pow(c_foil(), 0.5) * std::pow(p.c_Li_ref, 0.5); }
+    // Li counter-electrode overpotential; corrected mode: symmetric Butler-Volmer (D-12)
+    double li_eta(char state) const {
+        const double alpha = 0.5;
+        if (!m.faithful) return -(p.R * p.T / (alpha * p.F)) * std::asinh(m.i_app / (2.0 * i0_li()));
+        if (state == 'C') return 0.5 * std::log(m.i_app / i0_li()) / (alpha * p.F / (p.R * p.T));
+        if (state == 'D') return -(0.5 * std::log(m.i_app / i0_li())) / (alpha * p.F / (p.R * p.T));
+        return 0.0;
+    }
+    // corrected mode: Nernst potential of the lithium foil, (RT/F) ln(c/c_Li_ref)
+    double li_nernst() const { return p.R * p.T / p.F * std::log(c_foil() / p.c_Li_ref); }
+    // Corrected mode: cell voltage against the lithium foil (0 V). The solver fixes the gauge with
+    // phi2 = 0 at the foil face; the equations depend only on potential differences, so the
+    // foil-referenced potentials are the solved ones minus U_Li + eta_Li. (Imposing the foil
+    // reference as the boundary condition makes the first block singular at rest.)
+    double voltage() const { return c[(nj - 1) * NV + IP1] + li_eta('D') - li_nernst(); }
+};
+
+struct RunEnd {
+    std::string reason;
+    int steps;
+};
+
+// ---- faithful mode: the original program's constant-current discharge ----
+void write_faithful_row(const Cell& s, char state, std::FILE* out) {
+    const Params& p = s.p;
+    const double eta = s.li_eta(state);
+    std::fprintf(out, "%5c %s %s %s %s %s %s\n", state, fixed12(s.t / static_cast<double>(3600)).c_str(),
+                 fixed12(s.c[(s.nj - 1) * NV + IP1] + eta).c_str(), sci15(s.mAhg * p.M * s.m.lit36 / p.F).c_str(),
+                 sci15(eta * 1.0e3).c_str(), sci15(s.i0_li() * 1.0e3).c_str(), sci15(s.c[IC]).c_str());
+}
+
+RunEnd run_faithful(Model& m, std::FILE* out) {
+    Cell s(m);
+    const Params& p = m.p;
+    const char state = p.C_rate < 0 ? 'C' : 'D';
+    const double write_every = p.t_max / p.n_steps / 200;
+    double dt = p.t_max / static_cast<double>(p.n_steps);
+    long last_write = 0;  // an integer in the original (D-4)
+    RunEnd end{"max_steps", 0};
+    std::vector<Column> header = {STATE};
+    header.insert(header.end(), COLUMNS.begin(), COLUMNS.begin() + 6);
+    for (int it = 1; it <= p.n_steps; ++it) {
+        if (it == 1) {
+            write_header(out, header);
+            write_faithful_row(s, state, out);
+        } else if ((s.t - last_write) / 3600 >= write_every) {
+            write_faithful_row(s, state, out);
+            last_write = static_cast<long>(s.t - dt);
+        } else if (it >= p.n_steps) {
+            write_faithful_row(s, state, out);
+        } else if (s.c[(s.nj - 1) * NV + IP1] >= 99.0 && state == 'C') {
+            write_faithful_row(s, state, out); end.reason = "end_of_charge"; break;
+        } else if (std::isnan(s.dc[IC])) {
+            write_faithful_row(s, state, out); end.reason = "nan"; break;
+        } else if (s.t >= 99.0 * 3600.0) {
+            write_faithful_row(s, state, out); end.reason = "max_time"; break;
+        }
+        if (state == 'D') s.mAhg = s.mAhg + 1000.0 * m.i_spec * dt / 3600.0;
+        else s.mAhg = s.mAhg - 1000.0 * m.i_spec * dt / 3600.0;
+        m.assemble(s.c, dt, s.A, s.B, s.Dm, s.G);
+        if (!band::solve(NV, s.nj, s.A, s.B, s.Dm, s.G, s.dc, band::Pivot::legacy))
+            std::fill(s.dc.begin(), s.dc.end(), std::numeric_limits<double>::quiet_NaN());
+        for (std::size_t k = 0; k < s.c.size(); ++k) s.c[k] = s.c[k] + s.dc[k];
+        end.steps = it;
+        dt = p.t_max / static_cast<double>(p.n_steps);
+        s.t = s.t + dt;
+    }
+    return end;
+}
+
+// ---- corrected mode: the electrode with its particles, and one backward-Euler step ----
+struct CorrectedCell : Cell {
+    const int nc;                          // nodes per crystal
+    std::vector<double> xc;                // the crystals' log-odds (nl, nc), or the agglomerates' unknowns (nl, nja, NV)
+    std::unique_ptr<AggModel> agg;
+
+    explicit CorrectedCell(Model& mm) : Cell(mm), nc(p.nj_crystal) {
+        const double th0 = p.cs_init / m.cs_max();
+        xc.assign(static_cast<std::size_t>(nc) * m.nl, std::log(th0 / (1.0 - th0)));
+        if (m.agglom) {
+            agg = std::make_unique<AggModel>(m);
+            xc = agg->initial();
+        }
+    }
+
+    bool has_particles() const { return m.crystal || m.agglom; }
+
+    // lithiation at the surface and volume mean of crystal or agglomerate l (0-based)
+    void theta(int l, double& surface, double& mean) const {
+        const int n = m.crystal ? nc : p.nja;
+        const std::size_t stride = m.crystal ? 1 : NV, off = m.crystal ? 0 : ICS;
+        const std::size_t first = static_cast<std::size_t>(l) * n * stride + off;
+        const std::vector<double>& V = m.crystal ? m.xtal_V : agg->dV;
+        double vtot = 0.0, sum = 0.0;
+        for (int j = 0; j < n; ++j) {
+            vtot = vtot + V[j];
+            sum = sum + V[j] * sigm(xc[first + static_cast<std::size_t>(j) * stride]);
+        }
+        surface = sigm(xc[first + static_cast<std::size_t>(n - 1) * stride]);
+        mean = sum / vtot;
+    }
+
+    bool any_nan() const {
+        for (double x : c) if (std::isnan(x)) return true;
+        for (double x : xc) if (std::isnan(x)) return true;
+        return false;
+    }
+
+    // one step of length h at the current m.i_app; on failure the state is unchanged
+    bool newton_step(double h) {
+        if (m.crystal) return crystal_newton(h);
+        if (m.agglom) return agg->newton(c, xc, h, A, B, Dm, G);
+        const std::vector<double> c_old = c;
+        double prev = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < p.newton_max_iter; ++k) {
+            m.log_assemble(c, c_old, h, m.i_app, A, B, Dm, G);
+            equilibrate();
+            if (!band::solve(NV, nj, A, B, Dm, G, dc, band::Pivot::partial)) break;
+            const double lam = lbounded(dc);
+            double raw = 0.0;
+            for (double v : dc) raw = std::max(raw, std::abs(v));
+            for (std::size_t q = 0; q < c.size(); ++q) c[q] = c[q] + lam * dc[q];
+            const double upd = phys_update(c, dc);
+            if (!std::isfinite(raw) || raw > 1.0e3) break;
+            if (lam == 1.0 && converged(upd, prev, p.newton_tol)) return true;
+            prev = upd;
+        }
+        c = c_old;
+        return false;
+    }
+
+    // the physical limit the state has reached, reported as the exit reason when a step cannot be
+    // solved: electrolyte below 1e-3*c_bulk anywhere, or particles within 1e-3 of full or empty
+    std::string limit_reason() const {
+        double cmin = std::numeric_limits<double>::infinity(), thmin = cmin, thmax = -cmin;
+        auto lithiation = [&](double s) { thmin = std::min(thmin, sigm(s)); thmax = std::max(thmax, sigm(s)); };
+        for (int j = 0; j < nj; ++j) cmin = std::min(cmin, p.c_bulk * std::exp(c[j * NV + IC]));
+        if (m.crystal) {  // the crystal surfaces, where the reaction is
+            for (int l = 0; l < m.nl; ++l) lithiation(xc[static_cast<std::size_t>(l) * nc + nc - 1]);
+        } else if (m.agglom) {  // the agglomerates' pores and crystals
+            for (std::size_t q = 0; q < xc.size(); q += NV) {
+                cmin = std::min(cmin, p.c_bulk * std::exp(xc[q + IC]));
+                lithiation(xc[q + ICS]);
+            }
+        } else {
+            for (int j = m.s; j < nj; ++j) lithiation(c[j * NV + ICS]);
+        }
+        if (cmin < 1.0e-3 * p.c_bulk) return "electrolyte_depleted";
+        if (thmax > 1.0 - 1.0e-3) return "particles_full";
+        if (thmin < 1.0e-3) return "particles_empty";
+        return "solver_fail";
+    }
+
+private:
+    // the condensed Newton iteration's linear systems: the crystals' rows stacked into one tridiagonal system, and
+    // their coupling to the electrode
+    struct CrystalSystem {
+        std::vector<double> gcpl, Jce;     // (nl, 3): d(electrode rows)/d(surface s), d(surface row)/d(u, phi1, phi2)
+        std::vector<double> A, B, D;
+        std::vector<std::vector<double>> rhs, sol;   // the update, and the responses to u, phi1, phi2
+        CrystalSystem(std::size_t nl, std::size_t n)
+            : gcpl(3 * nl), Jce(3 * nl), A(n), B(n), D(n), rhs(4, std::vector<double>(n)), sol(4) {}
+    };
+
+    // scale every equation by the largest entry of its row in B (the solution is unchanged)
+    void equilibrate() {
+        for (int j = 0; j < nj; ++j)
+            for (int r = 0; r < NV; ++r) {
+                const std::size_t o = (static_cast<std::size_t>(j) * NV + r) * NV;
+                double sc = 0.0;
+                for (int k = 0; k < NV; ++k) sc = std::max(sc, std::abs(B[o + k]));
+                if (sc == 0.0) sc = 1.0;
+                for (int k = 0; k < NV; ++k) { A[o + k] = A[o + k] / sc; B[o + k] = B[o + k] / sc; Dm[o + k] = Dm[o + k] / sc; }
+                G[static_cast<std::size_t>(j) * NV + r] = G[static_cast<std::size_t>(j) * NV + r] / sc;
+            }
+    }
+
+    // crystal l's rows without the reaction (diffusion_rows in Python): storage plus the net outward
+    // diffusive flux of each control volume, and the tridiagonal dR/ds
+    void crystal_rows(int l, double h, const std::vector<double>& xcold, std::vector<double>& Rc,
+                      std::vector<double>& Bc, std::vector<double>& Dq, std::vector<double>& Aq) const {
+        std::vector<double> th(nc), dth(nc), gx(nc - 1), Jf(nc - 1);
+        const double csm = m.cs_max();
+        const std::size_t o = static_cast<std::size_t>(l) * nc;
+        for (int q = 0; q < nc; ++q) {
+            th[q] = sigm(xc[o + q]);
+            dth[q] = th[q] * sigm(-xc[o + q]);
+            Rc[q] = csm * m.xtal_V[q] * (th[q] - sigm(xcold[o + q])) / h;
+            Bc[q] = csm * m.xtal_V[q] * dth[q] / h;
+        }
+        for (int q = 0; q < nc - 1; ++q) {
+            gx[q] = p.D_c * csm * m.xtal_A[q] / m.xtal_h;
+            Jf[q] = -gx[q] * (th[q + 1] - th[q]);
+        }
+        std::fill(Dq.begin(), Dq.end(), 0.0);
+        std::fill(Aq.begin(), Aq.end(), 0.0);
+        for (int q = 0; q < nc - 1; ++q) {
+            Rc[q] = Rc[q] + Jf[q];
+            Bc[q] = Bc[q] + gx[q] * dth[q];
+            Dq[q] = -gx[q] * dth[q + 1];
+        }
+        for (int q = 1; q < nc; ++q) {
+            Rc[q] = Rc[q] - Jf[q - 1];
+            Bc[q] = Bc[q] + gx[q - 1] * dth[q];
+            Aq[q] = -gx[q - 1] * dth[q - 1];
+        }
+    }
+
+    // the crystals' equations with the surface reaction, whose terms also enter the electrode's B and G
+    void assemble_crystals(double h, const std::vector<double>& xc_old, CrystalSystem& sys) {
+        const double sgn[3] = {-1.0 / p.F, 1.0, -1.0};  // reaction sign in rows IC, IP1, IP2
+        std::vector<double> Rc(nc), Bc(nc), Dq(nc), Aq(nc);
+        for (auto& r : sys.rhs) std::fill(r.begin(), r.end(), 0.0);
+        for (int l = 1; l <= m.nl; ++l) {
+            const int j = m.s + l;
+            double y[NV], i, di[NV];
+            for (int v = 0; v < NV; ++v) y[v] = c[static_cast<std::size_t>(j) * NV + v];
+            y[ICS] = xc[static_cast<std::size_t>(l - 1) * nc + nc - 1];
+            m.log_rate(y, i, di);
+            const double w = m.a_x * m.dx[j];
+            for (int fl = 0; fl < 3; ++fl) {
+                G[static_cast<std::size_t>(j) * NV + fl] = G[static_cast<std::size_t>(j) * NV + fl] - (w * i) * sgn[fl];
+                for (int v = 0; v < 3; ++v) {
+                    const std::size_t o = (static_cast<std::size_t>(j) * NV + fl) * NV + v;
+                    B[o] = B[o] + (w * sgn[fl]) * di[v];
+                }
+                sys.gcpl[static_cast<std::size_t>(l - 1) * 3 + fl] = (w * di[ICS]) * sgn[fl];
+                sys.Jce[static_cast<std::size_t>(l - 1) * 3 + fl] = m.xtal_AR * di[fl] / p.F;
+            }
+            crystal_rows(l - 1, h, xc_old, Rc, Bc, Dq, Aq);
+            Rc[nc - 1] = Rc[nc - 1] + m.xtal_AR * i / p.F;
+            Bc[nc - 1] = Bc[nc - 1] + m.xtal_AR * di[ICS] / p.F;
+            for (int q = 0; q < nc; ++q) {
+                double sc = std::abs(Bc[q]);
+                if (sc == 0.0) sc = 1.0;
+                const std::size_t o = static_cast<std::size_t>(l - 1) * nc + q;
+                sys.A[o] = Aq[q] / sc;
+                sys.B[o] = Bc[q] / sc;
+                sys.D[o] = Dq[q] / sc;
+                sys.rhs[0][o] = -Rc[q] / sc;
+                if (q == nc - 1)
+                    for (int kk = 1; kk <= 3; ++kk) sys.rhs[kk][o] = -sys.Jce[static_cast<std::size_t>(l - 1) * 3 + kk - 1] / sc;
+            }
+        }
+    }
+
+    // condense the crystals into the electrode's diagonal blocks
+    void condense_crystals(const CrystalSystem& sys) {
+        for (int l = 1; l <= m.nl; ++l) {
+            const int j = m.s + l;
+            const std::size_t last = static_cast<std::size_t>(l) * nc - 1;
+            for (int fl = 0; fl < 3; ++fl) {
+                const double gc = sys.gcpl[static_cast<std::size_t>(l - 1) * 3 + fl];
+                for (int kk = 0; kk < 3; ++kk) {
+                    const std::size_t o = (static_cast<std::size_t>(j) * NV + fl) * NV + kk;
+                    B[o] = B[o] + gc * sys.sol[kk + 1][last];
+                }
+                G[static_cast<std::size_t>(j) * NV + fl] = G[static_cast<std::size_t>(j) * NV + fl] - gc * sys.sol[0][last];
+            }
+        }
+    }
+
+    // one backward-Euler step with crystals, solved by the condensed Newton iteration (see
+    // CondensedModel in Python and xtal_newton in the Fortran program)
+    bool crystal_newton(double h) {
+        const std::size_t ntot = static_cast<std::size_t>(nc) * m.nl;
+        const std::vector<double> c_old = c, xc_old = xc;
+        CrystalSystem sys(static_cast<std::size_t>(m.nl), ntot);
+        std::vector<double> dxc(ntot);
+        double prev = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < p.newton_max_iter; ++k) {
+            m.log_assemble(c, c_old, h, m.i_app, A, B, Dm, G);
+            assemble_crystals(h, xc_old, sys);
+            bool good = true;
+            for (int kk = 0; kk <= 3 && good; ++kk)
+                good = band::solve(1, static_cast<int>(ntot), sys.A, sys.B, sys.D, sys.rhs[kk], sys.sol[kk], band::Pivot::partial);
+            if (!good) break;
+            condense_crystals(sys);
+            equilibrate();
+            if (!band::solve(NV, nj, A, B, Dm, G, dc, band::Pivot::partial)) break;
+            const auto& sol = sys.sol;
+            for (int l = 1; l <= m.nl; ++l) {
+                const std::size_t j = static_cast<std::size_t>(m.s + l) * NV;
+                for (int q = 0; q < nc; ++q) {
+                    const std::size_t o = static_cast<std::size_t>(l - 1) * nc + q;
+                    dxc[o] = sol[0][o] + sol[1][o] * dc[j + 0] + sol[2][o] * dc[j + 1] + sol[3][o] * dc[j + 2];
+                }
+            }
+            double lam = lbounded(dc), mx = 0.0;
+            for (double v : dxc) mx = std::max(mx, std::abs(v));
+            if (mx > 2.0) lam = std::min(lam, 2.0 / mx);
+            // divergence is judged on the damped electrode update: near theta = 0 or 1 a linearized
+            // log-odds update of the crystals is legitimately huge, and through the condensation it
+            // also inflates the undamped electrode update; the step limit scales both down
+            double raw = 0.0;
+            for (double v : dc) raw = std::max(raw, std::abs(v));
+            raw = lam * raw;
+            for (std::size_t q = 0; q < c.size(); ++q) c[q] = c[q] + lam * dc[q];
+            for (std::size_t q = 0; q < ntot; ++q) xc[q] = xc[q] + lam * dxc[q];
+            double upd = 0.0;
+            for (std::size_t q = 0; q < c.size(); q += NV)
+                upd = std::max({upd, std::exp(c[q + IC]) * std::abs(dc[q + IC]), std::abs(dc[q + IP1]), std::abs(dc[q + IP2])});
+            for (std::size_t q = 0; q < ntot; ++q) {
+                const double th = sigm(xc[q]);
+                upd = std::max(upd, th * sigm(-xc[q]) * std::abs(dxc[q]));
+            }
+            if (!std::isfinite(raw) || raw > 1.0e3) break;
+            if (lam == 1.0 && converged(upd, prev, p.newton_tol)) return true;
+            prev = upd;
+        }
+        c = c_old;
+        xc = xc_old;
+        return false;
+    }
+};
+
+// ---- corrected mode: the output table and the profiles (#22; see output.py in Python) ----
+class Output {
+public:
+    Output(const CorrectedCell& cell, std::FILE* table) : s(cell), p(cell.p), out(table) {
+        keep = chosen(COLUMNS, s.has_particles() ? 13 : 9, p.columns, "output column");
+        keep[0] = true;                             // the time always (the state too)
+        if (!p.profile_file.empty()) open_profiles();
+    }
+    ~Output() { if (profiles) std::fclose(profiles); }
+    Output(const Output&) = delete;
+    Output& operator=(const Output&) = delete;
+
+    void header() const {
+        std::vector<Column> cols = {STATE};
+        for (std::size_t k = 0; k < COLUMNS.size(); ++k) if (keep[k]) cols.push_back(COLUMNS[k]);
+        write_header(out, cols);
+    }
+
+    // the state A5, Time and Voltage F12.5, Step I15, the others ES15.5
+    void row(int step) {
+        const Model& m = s.m;
+        const char st = m.i_app > 0 ? 'D' : (m.i_app < 0 ? 'C' : 'R');
+        double th[4] = {0.0, 0.0, 0.0, 0.0};        // of the first (separator side) and last (collector side) particle
+        if (s.has_particles()) { s.theta(0, th[0], th[1]); s.theta(m.nl - 1, th[2], th[3]); }
+        const double vals[13] = {s.t / 3600.0, s.voltage(), s.mAhg * p.M * 3.6 / p.F, s.li_eta(st) * 1.0e3,
+                                 s.i0_li() * 1.0e3, s.c_foil(), m.i_app * 1.0e3, static_cast<double>(step),
+                                 s.li_nernst() * 1.0e3, th[0], th[1], th[2], th[3]};
+        std::string line(4, ' ');
+        line += st;
+        for (int k = 0; k < 13; ++k) {
+            if (!keep[k]) continue;
+            if (k <= 1) line += " " + fixed12(vals[k]);
+            else if (k == 7) { char b[32]; std::snprintf(b, sizeof b, " %15d", step); line += b; }
+            else line += " " + sci15(vals[k]);
+        }
+        std::fprintf(out, "%s\n", line.c_str());
+        if (m.tabulated) {
+            for (int j = 0; j < s.nj; ++j) c_top = std::max(c_top, p.c_bulk * std::exp(s.c[j * NV + IC]));
+            if (m.agglom)
+                for (std::size_t k = IC; k < s.xc.size(); k += NV) c_top = std::max(c_top, p.c_bulk * std::exp(s.xc[k]));
+        }
+        if (profiles) profile_if_due();
+    }
+
+    // after the run: the last row's profile, if not already written, and a warning if the electrolyte table was left
+    void finish() {
+        if (profiles && last_profile != n_rows - 1) write_profile();
+        if (s.m.tabulated && c_top > s.m.table.top)
+            std::fprintf(stderr, "warning: the electrolyte concentration reached %.3E mol/cm3, above the last row of "
+                         "%s (%.3E): its last values were used there\n", c_top, p.electrolyte_file.c_str(), s.m.table.top);
+    }
+
+private:
+    const CorrectedCell& s;
+    const Params& p;
+    std::FILE *out, *profiles = nullptr;
+    std::vector<bool> keep, keep_var;
+    std::vector<double> times, xpos;                // profile times [s], sorted; node positions [cm]
+    std::size_t next_time = 0;
+    int n_rows = 0, last_profile = -1;
+    double c_top = 0.0;                             // the highest electrolyte concentration of the rows, pores included
+
+    void open_profiles() {
+        const Model& m = s.m;
+        const int nj = s.nj;
+        keep_var = chosen(PROFILE, s.has_particles() ? 5 : 4, p.profile_vars, "profile variable");
+        for (const auto& w : words_of(p.profile_times)) times.push_back(std::strtod(w.c_str(), nullptr));
+        std::sort(times.begin(), times.end());
+        // node positions (make_mesh in Python)
+        xpos.assign(nj, 0.0);
+        const double h_sep = p.L_sep / static_cast<double>(p.sep_node - 2);
+        const double h_cat = m.L_cath / static_cast<double>(nj - p.sep_node - 1);
+        for (int j = 1; j < m.s; ++j) xpos[j] = h_sep * static_cast<double>(j) - h_sep / 2.0;
+        xpos[m.s] = p.L_sep;
+        for (int j = m.s + 1; j < nj - 1; ++j) xpos[j] = p.L_sep + h_cat * static_cast<double>(j - m.s) - h_cat / 2.0;
+        xpos[nj - 1] = m.L_cath + p.L_sep;
+        profiles = std::fopen(p.profile_file.c_str(), "w");
+        if (!profiles) throw std::runtime_error("cannot write " + p.profile_file);
+        std::vector<Column> cols = {{"Time", "hours", 15}, {"x", "um", 15}};
+        for (std::size_t k = 0; k < PROFILE.size(); ++k) if (keep_var[k]) cols.push_back(PROFILE[k]);
+        write_header(profiles, cols);
+    }
+
+    // with every profile_every-th row, and at the first row at or after each of profile_times
+    void profile_if_due() {
+        const int i = n_rows++;
+        bool due = p.profile_every > 0 && i % p.profile_every == 0;
+        while (next_time < times.size() && s.t >= times[next_time] * (1.0 - 1.0e-12)) { ++next_time; due = true; }
+        if (due) { write_profile(); last_profile = i; }
+    }
+
+    // a row per node with the time [h], x [um] and the chosen variables (NaN where absent)
+    void write_profile() const {
+        const Model& m = s.m;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double shift = s.c[static_cast<std::size_t>(s.nj - 1) * NV + IP1] - s.voltage();  // the foil reference
+        for (int j = 0; j < s.nj; ++j) {
+            double v[5] = {nan, nan, nan, nan, nan};
+            const std::size_t o = static_cast<std::size_t>(j) * NV;
+            v[0] = p.c_bulk * std::exp(s.c[o + IC]);
+            if (j >= m.s) v[1] = s.c[o + IP1] - shift;
+            v[2] = s.c[o + IP2] - shift;
+            if (s.has_particles()) {
+                const int l = j - m.s - 1;
+                if (l >= 0 && l < m.nl) s.theta(l, v[4], v[3]);
+            } else if (j >= m.s) {
+                v[3] = sigm(s.c[o + ICS]);
+            }
+            std::string line = sci15p7(s.t / 3600.0) + " " + sci15p7(xpos[j] * 1.0e4);
+            for (int k = 0; k < 5; ++k) if (keep_var[k]) line += " " + sci15p7(v[k]);
+            std::fprintf(profiles, "%s\n", line.c_str());
+        }
+    }
+};
+
+// ---- corrected mode: a protocol of cc / cv / rest steps (see driver.py in Python) ----
+class Driver {
+public:
+    Driver(CorrectedCell& cell, Output& output, const std::vector<Step>& protocol)
+        : s(cell), m(cell.m), p(cell.p), out(output), steps(protocol), adaptive(p.dt_mode == "adaptive") {}
+
+    RunEnd run() {
+        double I_restart = 0.0;
+        if (!p.restart_read.empty())
+            read_restart(p.restart_read, p.particle_model, s.c, s.nj, s.xc, m.nl, s.t, s.mAhg, I_restart);
+        I = steps[0].kind == Kind::cc ? steps[0].C * m.i_1C : 0.0;
+        m.i_app = I;
+        out.header();
+        out.row(1);
+        if (!p.restart_read.empty() && steps[0].kind == Kind::cv) I = I_restart;  // as after the run it came from
+        last_write = s.t;
+        std::string reason;
+        bool finished = true;
+        for (std::size_t k = 0; k < steps.size() && finished; ++k) finished = run_step(steps[k], static_cast<int>(k) + 1, reason);
+        if (finished && steps.size() > 1) reason = "end_of_protocol";
+        out.finish();
+        if (!p.restart_write.empty())
+            write_restart(p.restart_write, p.particle_model, s.t, s.mAhg, m.i_app, s.c, s.nj, s.xc, m.nl);
+        return {reason, n_done};
+    }
+
+private:
+    CorrectedCell& s;
+    Model& m;
+    const Params& p;
+    Output& out;
+    const std::vector<Step>& steps;
+    const bool adaptive;
+    double I = 0.0, last_write = 0.0;
+    int n_done = 0;
+
+    // one protocol step; false ends the run. `reason` is why the step, or the run, ended
+    bool run_step(const Step& st, int step_no, std::string& reason) {
+        const double dt = p.t_max / static_cast<double>(p.n_steps);
+        const double h_max = p.dt_max > 0.0 ? p.dt_max : p.write_interval;
+        double t_step = 0.0;
+        if (st.kind == Kind::cc) I = st.C * m.i_1C;
+        else if (st.kind == Kind::rest) I = 0.0;
+        double h_next = dt, hp = 0.0;                // adaptive: the next step; the step before this one ...
+        bool have_prev = false;
+        std::vector<double> c0, xc0, cp, xcp;        // ... and the states before this step and the one before it
+        while (true) {
+            double h = st.t < 0 ? dt : std::min(dt, st.t - t_step);
+            bool clipped = false;
+            const double I_start = I;
+            if (adaptive) {
+                h = std::min(std::min(h_next, h_max), last_write + p.write_interval - s.t);
+                if (st.t >= 0) h = std::min(h, st.t - t_step);
+                clipped = h < h_next;
+                c0 = s.c;
+                xc0 = s.xc;
+            }
+            double h_done = 0.0;
+            bool stopped = false, ok;
+            std::string why;
+            if (st.kind == Kind::cv) {
+                ok = cv_advance(h, st.V, h_done);
+                stopped = st.Imin >= 0 && std::abs(I) <= st.Imin * m.i_1C;
+                why = "current_limit";
+            } else {
+                m.i_app = I;
+                ok = advance(h, h_done, stopped, st.kind == Kind::cc, st.Vmin, st.Vmax);
+                why = stopped && s.voltage() <= st.Vmin ? "cutoff_low" : "cutoff_high";
+            }
+            m.i_app = I;
+            if (!ok) {
+                // keep the sub-steps completed before the failure: the limit is judged where it was reached
+                if (st.kind != Kind::cv && h_done > 0.0) count(h_done);
+                return end(step_no, s.limit_reason(), reason);
+            }
+            if (adaptive && !stopped) {
+                double fac = 2.0;
+                if (have_prev) {
+                    const double err = local_error(c0, xc0, cp, xcp, h_done, hp);
+                    if (err != 0.0) fac = std::min(2.0, std::max(0.2, 0.9 / std::sqrt(err)));
+                    if (err > 1.0 && h_done > p.dt_min) {
+                        h_next = std::max(p.dt_min, h_done * fac);   // redo the step, shorter
+                        s.c = c0;
+                        s.xc = xc0;
+                        I = I_start;
+                        m.i_app = I;
+                        continue;
+                    }
+                }
+                cp = c0;
+                xcp = xc0;
+                hp = h_done;
+                have_prev = true;
+                if (!(clipped && fac >= 1.0)) h_next = std::max(p.dt_min, h_done * fac);
+            }
+            count(h_done);
+            t_step = t_step + h_done;
+            if (s.any_nan()) return end(step_no, "nan", reason);
+            if (stopped || (st.t >= 0 && t_step >= st.t * (1.0 - 1.0e-12))) {
+                out.row(step_no);
+                last_write = s.t;
+                reason = stopped ? why : "duration";
+                return true;
+            }
+            if (s.t - last_write >= p.write_interval * (adaptive ? 1.0 - 1.0e-12 : 1.0)) {
+                out.row(step_no);
+                last_write = s.t;
+            }
+            if (s.t >= 99.0 * 3600.0) return end(step_no, "max_time", reason);
+        }
+    }
+
+    // the time, the capacity and the count of steps after a step of length h
+    void count(double h) {
+        s.mAhg = s.mAhg + 1000.0 * (I / m.mass_area) * h / 3600.0;
+        s.t = s.t + h;
+        ++n_done;
+    }
+
+    bool end(int step_no, const std::string& why, std::string& reason) {
+        out.row(step_no);
+        reason = why;
+        return false;
+    }
+
+    // advance by dt; with check, locate a voltage-cutoff crossing to within 0.1 mV
+    bool advance(double dt, double& t_done, bool& stopped, bool check, double vlo, double vhi) {
+        const double min_dt = 1.0e-10, event_dv = 1.0e-4, event_min_dt = 1.0e-12;
+        const int max_failures = 200;  // Newton failures allowed within one step
+        int failures = 0;
+        double h = dt;
+        t_done = 0.0;
+        stopped = false;
+        while (t_done < dt) {
+            h = std::min(h, dt - t_done);
+            const std::vector<double> c_save = s.c, xc_save = s.xc;
+            if (!s.newton_step(h)) {
+                if (h / 2 < min_dt || ++failures >= max_failures) {
+                    s.c = c_save;  // give up: keep the last converged sub-step (t_done advanced to it)
+                    s.xc = xc_save;
+                    return false;
+                }
+                h = h / 2;
+                continue;
+            }
+            if (check) {
+                // a discharge ends at vlo, a charge at vhi (the other bound is not its cutoff)
+                const double v = s.voltage();
+                const double mg = m.i_app > 0 ? v - vlo : m.i_app < 0 ? vhi - v : std::min(v - vlo, vhi - v);
+                if (mg < 0.0) {
+                    if (mg < -event_dv && h / 2 >= event_min_dt) { s.c = c_save; s.xc = xc_save; h = h / 2; continue; }
+                    t_done = t_done + h;
+                    stopped = true;
+                    return true;
+                }
+            }
+            t_done = t_done + h;
+            h = 2.0 * h;  // grow back after a success (up to dt, by the min above)
+        }
+        return true;
+    }
+
+    // one constant-voltage time step: find I with V(I) = V_set (see driver.cv_step in Python)
+    bool cv_step(double h, double V_set) {
+        const double tol = 1.0e-9, inf = std::numeric_limits<double>::infinity();
+        const std::vector<double> c_start = s.c, xc_start = s.xc;
+        auto restore = [&]() { s.c = c_start; s.xc = xc_start; };
+        auto f = [&](double Itry, bool& good) {
+            restore();
+            m.i_app = Itry;
+            good = s.newton_step(h);
+            if (!good) return Itry < 0 ? inf : -inf;
+            return s.voltage() - V_set;
+        };
+        bool good;
+        double fI = f(I, good);
+        if (good && std::abs(fI) <= tol) return true;
+        double grow = std::max(std::abs(I), 1.0e-2 * m.i_1C), a = 0, b = 0, fa = 0, fb = 0;
+        bool have_a = false, have_b = false;
+        for (int it = 0; it < 60; ++it) {
+            if (fI > 0) {
+                a = I; fa = fI; have_a = true;
+                if (have_b) break;
+                I = I < 0 ? 0.0 : I + grow;
+            } else {
+                b = I; fb = fI; have_b = true;
+                if (have_a) break;
+                I = I > 0 ? 0.0 : I - grow;
+            }
+            grow *= 2.0;
+            fI = f(I, good);
+            if (good && std::abs(fI) <= tol) return true;
+        }
+        if (!(have_a && have_b)) { restore(); return false; }
+        int side = 0;
+        for (int it = 0; it < 200; ++it) {
+            if (std::isfinite(fa) && std::isfinite(fb)) {
+                I = (a * fb - b * fa) / (fb - fa);
+                if (!(a < I && I < b)) I = 0.5 * (a + b);
+            } else {
+                I = 0.5 * (a + b);
+            }
+            fI = f(I, good);
+            if (std::abs(fI) <= tol || (b - a) <= 1.0e-14 * m.i_1C) {
+                // a collapsed bracket can sit on the edge of the currents for which a step converges,
+                // next to a state far from V_set: accept only a state on the set voltage
+                const bool accept = good && std::abs(fI) <= 1.0e-6;
+                if (!accept) restore();
+                return accept;
+            }
+            if (fI > 0) {
+                a = I; fa = fI;
+                if (side == 1 && std::isfinite(fb)) fb *= 0.5;
+                side = 1;
+            } else {
+                b = I; fb = fI;
+                if (side == -1 && std::isfinite(fa)) fa *= 0.5;
+                side = -1;
+            }
+        }
+        restore();
+        return false;
+    }
+
+    // a constant-voltage sub-step: cv_step over h, halved (down to 1e-10 s) while no current holds V_set
+    // for that long; on failure the state and I are as on entry and h_done = 0
+    bool cv_advance(double h, double V_set, double& h_done) {
+        const double I_guess = I;
+        const std::vector<double> c_begin = s.c, xc_begin = s.xc;
+        auto restore = [&]() { s.c = c_begin; s.xc = xc_begin; I = I_guess; };
+        h_done = h;
+        while (true) {
+            restore();
+            if (cv_step(h_done, V_set)) return true;
+            if (h_done / 2 < 1.0e-10) break;
+            h_done = h_done / 2;
+        }
+        restore();
+        h_done = 0.0;
+        return false;
+    }
+
+    // adaptive steps (see driver.py): backward Euler's local error, h/(h + hp) times the weighted RMS of the
+    // new state less the linear predictor through the two states before it; weights atol + rtol*|x|
+    double local_error(const std::vector<double>& c0, const std::vector<double>& xc0, const std::vector<double>& cp,
+                       const std::vector<double>& xcp, double h, double hp) const {
+        double sum = 0.0;
+        auto add = [&](const std::vector<double>& x, const std::vector<double>& x0, const std::vector<double>& xp) {
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                const double pred = x0[i] + (h / hp) * (x0[i] - xp[i]);
+                const double e = (x[i] - pred) / (p.atol + p.rtol * std::abs(x[i]));
+                sum = sum + e * e;
+            }
+        };
+        add(s.c, c0, cp);
+        add(s.xc, xc0, xcp);
+        return h / (h + hp) * std::sqrt(sum / static_cast<double>(s.c.size() + s.xc.size()));
+    }
+};
+
+RunEnd run_corrected(Model& m, const std::vector<Step>& steps, std::FILE* out) {
+    CorrectedCell cell(m);
+    Output output(cell, out);
+    return Driver(cell, output, steps).run();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1331,731 +2090,16 @@ int main(int argc, char** argv) {
         validate(input);
         Model m(input);
         const Params& p = m.p;
-        const int nj = p.nj;
         std::vector<Step> steps;
         if (!m.faithful) steps = parse_protocol(p.steps, p.C_rate, p.V_min, p.V_max, p.cycles);
+
         std::FILE* out = std::fopen(p.file.c_str(), "w");
         if (!out) throw std::runtime_error("cannot write " + p.file);
-
-        std::vector<double> c(static_cast<std::size_t>(nj) * NV), dc(c.size(), 0.0), A(c.size() * NV), B(A.size()),
-            Dm(A.size()), G(c.size());
-        for (int j = 0; j < nj; ++j) {
-            c[j * NV + IC] = p.c_bulk; c[j * NV + IP1] = p.phi1_init; c[j * NV + IP2] = p.phi2_init; c[j * NV + ICS] = p.cs_init;
-        }
-        if (!m.faithful) {  // corrected mode: u = ln(c/c_bulk) and the particles' log-odds
-            const double th0 = p.cs_init / m.cs_max();
-            for (int j = 0; j < nj; ++j) { c[j * NV + IC] = 0.0; c[j * NV + ICS] = std::log(th0 / (1.0 - th0)); }
-        }
-        const int nc = p.nj_crystal;
-        std::vector<double> xc(static_cast<std::size_t>(nc) * m.nl, std::log((p.cs_init / m.cs_max()) / (1.0 - p.cs_init / m.cs_max())));
-        // the agglomerate model keeps its unknowns in xc too, (l*nja + k)*NV + v, so the driver handles both alike
-        std::unique_ptr<AggModel> agg;
-        if (m.agglom) {
-            agg = std::make_unique<AggModel>(m);
-            xc = agg->initial();
-        }
-        double t = 0.0, mAhg = 0.0, dt = p.t_max / static_cast<double>(p.n_steps);
-        std::string exit_reason = "max_steps";
-        int nsolve = 0;
-
-        auto header_lines = [&](bool extended) {
-            std::vector<std::string> h1 = {"State", "Time", "Voltage", "Equivalence", "Anode_Eta", "anode_exchange_c", "Edge_c0"};
-            std::vector<std::string> h2 = {"CDR", "hours", "Volts", "electron_equivs", "mV", "mA/cm2", "mol/cm3"};
-            if (extended) { h1.push_back("Current"); h1.push_back("Step"); h1.push_back("Li_Nernst");
-                          h2.push_back("mA/cm2"); h2.push_back("#"); h2.push_back("mV"); }
-            if (extended && (m.crystal || m.agglom))
-                for (const char* name : {"Th_surf_sep", "Th_mean_sep", "Th_surf_col", "Th_mean_col"}) {
-                    h1.push_back(name);
-                    h2.push_back("-");
-                }
-            for (auto* h : {&h1, &h2}) {
-                std::string l = fit((*h)[0], 5) + " " + fit((*h)[1], 12) + " " + fit((*h)[2], 12);
-                for (std::size_t k = 3; k < h->size(); ++k) l += " " + fit((*h)[k], 15);
-                std::fprintf(out, "%s\n", l.c_str());
-            }
-        };
-        // electrolyte concentration at the foil (corrected mode stores u = ln(c/c_bulk))
-        auto c_foil = [&]() { return m.faithful ? c[IC] : p.c_bulk * std::exp(c[IC]); };
-        auto i0_li = [&]() { return p.F * p.k_Li * std::pow(c_foil(), 0.5) * std::pow(p.c_Li_ref, 0.5); };
-        // Li counter-electrode overpotential; corrected mode: symmetric Butler-Volmer (D-12)
-        auto li_eta = [&](char state) {
-            const double alpha = 0.5;
-            if (!m.faithful) return -(p.R * p.T / (alpha * p.F)) * std::asinh(m.i_app / (2.0 * i0_li()));
-            if (state == 'C') return 0.5 * std::log(m.i_app / i0_li()) / (alpha * p.F / (p.R * p.T));
-            if (state == 'D') return -(0.5 * std::log(m.i_app / i0_li())) / (alpha * p.F / (p.R * p.T));
-            return 0.0;
-        };
-        // corrected mode: Nernst potential of the lithium foil, (RT/F) ln(c/c_Li_ref)
-        auto li_nernst = [&]() { return p.R * p.T / p.F * std::log(c_foil() / p.c_Li_ref); };
-        // Corrected mode: cell voltage against the lithium foil (0 V). The solver fixes the gauge with
-        // phi2 = 0 at the foil face; the equations depend only on potential differences, so the
-        // foil-referenced potentials are the solved ones minus U_Li + eta_Li. (Imposing the foil
-        // reference as the boundary condition makes the first block singular at rest.)
-        auto cell_voltage = [&]() { return c[(nj - 1) * NV + IP1] + li_eta('D') - li_nernst(); };
-
-        if (m.faithful) {
-            // ---------------- the original program's constant-current discharge ----------------
-            const char state = p.C_rate < 0 ? 'C' : 'D';
-            const double write_every = p.t_max / p.n_steps / 200;
-            long last_write = 0;  // an integer in the original (D-4)
-            auto write_row = [&](bool header) {
-                if (header) header_lines(false);
-                const double eta = li_eta(state);
-                std::fprintf(out, "%5c %s %s %s %s %s %s\n", state, fixed12(t / static_cast<double>(3600)).c_str(),
-                             fixed12(c[(nj - 1) * NV + IP1] + eta).c_str(), sci15(mAhg * p.M * m.lit36 / p.F).c_str(),
-                             sci15(eta * 1.0e3).c_str(), sci15(i0_li() * 1.0e3).c_str(), sci15(c[IC]).c_str());
-            };
-            for (int it = 1; it <= p.n_steps; ++it) {
-                if (it == 1) {
-                    write_row(true);
-                } else if ((t - last_write) / 3600 >= write_every) {
-                    write_row(false);
-                    last_write = static_cast<long>(t - dt);
-                } else if (it >= p.n_steps) {
-                    write_row(false);
-                } else if (c[(nj - 1) * NV + IP1] >= 99.0 && state == 'C') {
-                    write_row(false); exit_reason = "end_of_charge"; break;
-                } else if (std::isnan(dc[IC])) {
-                    write_row(false); exit_reason = "nan"; break;
-                } else if (t >= 99.0 * 3600.0) {
-                    write_row(false); exit_reason = "max_time"; break;
-                }
-                if (state == 'D') mAhg = mAhg + 1000.0 * m.i_spec * dt / 3600.0;
-                else mAhg = mAhg - 1000.0 * m.i_spec * dt / 3600.0;
-                m.assemble(c, dt, A, B, Dm, G);
-                if (!band::solve(NV, nj, A, B, Dm, G, dc, band::Pivot::legacy))
-                    std::fill(dc.begin(), dc.end(), std::numeric_limits<double>::quiet_NaN());
-                for (std::size_t k = 0; k < c.size(); ++k) c[k] = c[k] + dc[k];
-                nsolve = it;
-                dt = p.t_max / static_cast<double>(p.n_steps);
-                t = t + dt;
-            }
-        } else {
-            // ---------------- corrected mode: protocol of cc / cv / rest steps ----------------
-            auto write_row_default = [&](bool header, int step) {
-                if (header) header_lines(true);
-                const char st = m.i_app > 0 ? 'D' : (m.i_app < 0 ? 'C' : 'R');
-                const double eta = li_eta(st);
-                std::fprintf(out, "%5c %s %s %s %s %s %s %s %15d %s", st, fixed12(t / 3600.0).c_str(),
-                             fixed12(cell_voltage()).c_str(), sci15(mAhg * p.M * 3.6 / p.F).c_str(),
-                             sci15(eta * 1.0e3).c_str(), sci15(i0_li() * 1.0e3).c_str(), sci15(c_foil()).c_str(),
-                             sci15(m.i_app * 1.0e3).c_str(), step, sci15(li_nernst() * 1.0e3).c_str());
-                if (m.crystal) {
-                    // surface and volume-mean theta of the first (separator side) and last (collector side) crystal
-                    const int nc = p.nj_crystal;
-                    const std::size_t last = static_cast<std::size_t>(m.nl - 1) * nc;
-                    double vtot = 0.0, ms = 0.0, mc = 0.0;
-                    for (int j = 0; j < nc; ++j) {
-                        vtot = vtot + m.xtal_V[j];
-                        ms = ms + m.xtal_V[j] * sigm(xc[j]);
-                        mc = mc + m.xtal_V[j] * sigm(xc[last + j]);
-                    }
-                    std::fprintf(out, " %s %s %s %s", sci15(sigm(xc[nc - 1])).c_str(), sci15(ms / vtot).c_str(),
-                                 sci15(sigm(xc[last + nc - 1])).c_str(), sci15(mc / vtot).c_str());
-                } else if (m.agglom) {
-                    // surface-crystal and volume-mean theta of the first and last agglomerate
-                    const int na = p.nja;
-                    const std::size_t last = static_cast<std::size_t>(m.nl - 1) * na * NV;
-                    double vtot = 0.0, ms = 0.0, mc = 0.0;
-                    for (int j = 0; j < na; ++j) {
-                        vtot = vtot + agg->dV[j];
-                        ms = ms + agg->dV[j] * sigm(xc[static_cast<std::size_t>(j) * NV + ICS]);
-                        mc = mc + agg->dV[j] * sigm(xc[last + static_cast<std::size_t>(j) * NV + ICS]);
-                    }
-                    std::fprintf(out, " %s %s %s %s", sci15(sigm(xc[static_cast<std::size_t>(na - 1) * NV + ICS])).c_str(),
-                                 sci15(ms / vtot).c_str(), sci15(sigm(xc[last + static_cast<std::size_t>(na - 1) * NV + ICS])).c_str(),
-                                 sci15(mc / vtot).c_str());
-                }
-                std::fprintf(out, "\n");
-            };
-            // ---- configurable output (#22; see output.py in Python) ----
-            const char* COL_NAMES[13] = {"Time", "Voltage", "Equivalence", "Anode_Eta", "anode_exchange_c", "Edge_c0",
-                                         "Current", "Step", "Li_Nernst", "Th_surf_sep", "Th_mean_sep", "Th_surf_col",
-                                         "Th_mean_col"};
-            const char* COL_UNITS[13] = {"hours", "Volts", "electron_equivs", "mV", "mA/cm2", "mol/cm3", "mA/cm2", "#",
-                                         "mV", "-", "-", "-", "-"};
-            const char* PV_NAMES[5] = {"c", "phi1", "phi2", "theta", "theta_surf"};
-            const char* PV_UNITS[5] = {"mol/cm3", "V", "V", "-", "-"};
-            const bool use_columns = !p.columns.empty();
-            bool col_keep[13] = {true};                 // the time always (the state too)
-            const int ncol_avail = (m.crystal || m.agglom) ? 13 : 9;
-            for (const auto& w : words_of(p.columns)) {
-                bool found = false;
-                for (int k = 0; k < ncol_avail; ++k)
-                    if (lowered(w) == lowered(COL_NAMES[k])) { col_keep[k] = true; found = true; }
-                if (!found) throw std::runtime_error("unknown output column '" + w + "'");
-            }
-            bool pv_on[5] = {false, false, false, false, false};
-            const int npv_avail = (m.crystal || m.agglom) ? 5 : 4;
-            std::vector<double> ptimes, xpos(nj, 0.0);
-            std::FILE* pf = nullptr;
-            int n_rows = 0, last_prof = -1;
-            std::size_t ipt = 0;
-            if (!p.profile_file.empty()) {
-                if (p.profile_vars.empty()) for (int k = 0; k < npv_avail; ++k) pv_on[k] = true;
-                for (const auto& w : words_of(p.profile_vars)) {
-                    bool found = false;
-                    for (int k = 0; k < npv_avail; ++k)
-                        if (lowered(w) == PV_NAMES[k]) { pv_on[k] = true; found = true; }
-                    if (!found) throw std::runtime_error("unknown profile variable '" + w + "'");
-                }
-                for (const auto& w : words_of(p.profile_times)) ptimes.push_back(std::strtod(w.c_str(), nullptr));
-                std::sort(ptimes.begin(), ptimes.end());
-                // node positions [cm] (make_mesh in Python)
-                const double h_sep = p.L_sep / static_cast<double>(p.sep_node - 2);
-                const double h_cat = m.L_cath / static_cast<double>(nj - p.sep_node - 1);
-                for (int j = 1; j < m.s; ++j) xpos[j] = h_sep * static_cast<double>(j) - h_sep / 2.0;
-                xpos[m.s] = p.L_sep;
-                for (int j = m.s + 1; j < nj - 1; ++j) xpos[j] = p.L_sep + h_cat * static_cast<double>(j - m.s) - h_cat / 2.0;
-                xpos[nj - 1] = m.L_cath + p.L_sep;
-                pf = std::fopen(p.profile_file.c_str(), "w");
-                if (!pf) throw std::runtime_error("cannot write " + p.profile_file);
-                std::string h1 = fit("Time", 15) + " " + fit("x", 15), h2 = fit("hours", 15) + " " + fit("um", 15);
-                for (int k = 0; k < 5; ++k)
-                    if (pv_on[k]) { h1 += " " + fit(PV_NAMES[k], 15); h2 += " " + fit(PV_UNITS[k], 15); }
-                std::fprintf(pf, "%s\n%s\n", h1.c_str(), h2.c_str());
-            }
-            // one profile: a row per node with the time [h], x [um] and the chosen variables (NaN where absent)
-            auto write_profile = [&]() {
-                const double nan = std::numeric_limits<double>::quiet_NaN();
-                const double shift = c[static_cast<std::size_t>(nj - 1) * NV + IP1] - cell_voltage();  // the foil reference
-                for (int j = 0; j < nj; ++j) {
-                    double v[5] = {nan, nan, nan, nan, nan};
-                    const std::size_t o = static_cast<std::size_t>(j) * NV;
-                    v[0] = p.c_bulk * std::exp(c[o + IC]);
-                    if (j >= m.s) v[1] = c[o + IP1] - shift;
-                    v[2] = c[o + IP2] - shift;
-                    if (m.crystal || m.agglom) {
-                        const int l = j - m.s;
-                        if (l >= 1 && l <= m.nl) {
-                            double vtot = 0.0, ms = 0.0;
-                            if (m.crystal) {
-                                const int nc = p.nj_crystal;
-                                const std::size_t b = static_cast<std::size_t>(l - 1) * nc;
-                                for (int q = 0; q < nc; ++q) {
-                                    vtot = vtot + m.xtal_V[q];
-                                    ms = ms + m.xtal_V[q] * sigm(xc[b + q]);
-                                }
-                                v[4] = sigm(xc[b + nc - 1]);
-                            } else {
-                                const int na = p.nja;
-                                const std::size_t b = static_cast<std::size_t>(l - 1) * na * NV;
-                                for (int q = 0; q < na; ++q) {
-                                    vtot = vtot + agg->dV[q];
-                                    ms = ms + agg->dV[q] * sigm(xc[b + static_cast<std::size_t>(q) * NV + ICS]);
-                                }
-                                v[4] = sigm(xc[b + static_cast<std::size_t>(na - 1) * NV + ICS]);
-                            }
-                            v[3] = ms / vtot;
-                        }
-                    } else if (j >= m.s) {
-                        v[3] = sigm(c[o + ICS]);
-                    }
-                    std::string row = sci15p7(t / 3600.0) + " " + sci15p7(xpos[j] * 1.0e4);
-                    for (int k = 0; k < 5; ++k) if (pv_on[k]) row += " " + sci15p7(v[k]);
-                    std::fprintf(pf, "%s\n", row.c_str());
-                }
-            };
-            // after an output row: a profile with every profile_every-th row and at the first row at or after each of
-            // profile_times (the last row's is written after the run, if not already)
-            auto profile_hook = [&]() {
-                if (!pf) return;
-                const int i = n_rows++;
-                bool due = p.profile_every > 0 && i % p.profile_every == 0;
-                while (ipt < ptimes.size() && t >= ptimes[ipt] * (1.0 - 1.0e-12)) { ++ipt; due = true; }
-                if (due) { write_profile(); last_prof = i; }
-            };
-            // the time series with the chosen columns: the state A5, Time and Voltage F12.5, Step I15, others ES15.5
-            double c_top = 0.0;  // the highest electrolyte concentration of the output rows, agglomerate pores included
-            auto write_row = [&](bool header, int step) {
-                if (m.tabulated) {
-                    for (int j = 0; j < nj; ++j) c_top = std::max(c_top, p.c_bulk * std::exp(c[j * NV + IC]));
-                    if (m.agglom)
-                        for (std::size_t k = IC; k < xc.size(); k += NV) c_top = std::max(c_top, p.c_bulk * std::exp(xc[k]));
-                }
-                if (!use_columns) {
-                    write_row_default(header, step);
-                    profile_hook();
-                    return;
-                }
-                const char st = m.i_app > 0 ? 'D' : (m.i_app < 0 ? 'C' : 'R');
-                const double eta = li_eta(st);
-                double th[4] = {0.0, 0.0, 0.0, 0.0};
-                if (m.crystal || m.agglom) {
-                    // as write_row_default: surface and mean theta of the first and last crystal or agglomerate
-                    const bool cr = m.crystal;
-                    const int n = cr ? p.nj_crystal : p.nja;
-                    const std::size_t stride = cr ? 1 : NV, off = cr ? 0 : ICS;
-                    const std::size_t last = static_cast<std::size_t>(m.nl - 1) * n * stride;
-                    double vtot = 0.0, ms = 0.0, mc = 0.0;
-                    for (int j = 0; j < n; ++j) {
-                        const double w = cr ? m.xtal_V[j] : agg->dV[j];
-                        vtot = vtot + w;
-                        ms = ms + w * sigm(xc[static_cast<std::size_t>(j) * stride + off]);
-                        mc = mc + w * sigm(xc[last + static_cast<std::size_t>(j) * stride + off]);
-                    }
-                    th[0] = sigm(xc[static_cast<std::size_t>(n - 1) * stride + off]); th[1] = ms / vtot;
-                    th[2] = sigm(xc[last + static_cast<std::size_t>(n - 1) * stride + off]); th[3] = mc / vtot;
-                }
-                const double vals[13] = {t / 3600.0, cell_voltage(), mAhg * p.M * 3.6 / p.F, eta * 1.0e3, i0_li() * 1.0e3,
-                                         c_foil(), m.i_app * 1.0e3, static_cast<double>(step), li_nernst() * 1.0e3,
-                                         th[0], th[1], th[2], th[3]};
-                if (header) {
-                    std::string h1 = fit("State", 5), h2 = fit("CDR", 5);
-                    for (int k = 0; k < 13; ++k) {
-                        if (!col_keep[k]) continue;
-                        const int w = k <= 1 ? 12 : 15;
-                        h1 += " " + fit(COL_NAMES[k], w);
-                        h2 += " " + fit(COL_UNITS[k], w);
-                    }
-                    std::fprintf(out, "%s\n%s\n", h1.c_str(), h2.c_str());
-                }
-                std::string row(4, ' ');
-                row += st;
-                for (int k = 0; k < 13; ++k) {
-                    if (!col_keep[k]) continue;
-                    if (k <= 1) row += " " + fixed12(vals[k]);
-                    else if (k == 7) { char b[32]; std::snprintf(b, sizeof b, " %15d", step); row += b; }
-                    else row += " " + sci15(vals[k]);
-                }
-                std::fprintf(out, "%s\n", row.c_str());
-                profile_hook();
-            };
-            // scale every equation by the largest entry of its row in B (the solution is unchanged)
-            auto equilibrate = [&]() {
-                for (int j = 0; j < nj; ++j)
-                    for (int r = 0; r < NV; ++r) {
-                        const std::size_t o = (static_cast<std::size_t>(j) * NV + r) * NV;
-                        double sc = 0.0;
-                        for (int k = 0; k < NV; ++k) sc = std::max(sc, std::abs(B[o + k]));
-                        if (sc == 0.0) sc = 1.0;
-                        for (int k = 0; k < NV; ++k) { A[o + k] = A[o + k] / sc; B[o + k] = B[o + k] / sc; Dm[o + k] = Dm[o + k] / sc; }
-                        G[static_cast<std::size_t>(j) * NV + r] = G[static_cast<std::size_t>(j) * NV + r] / sc;
-                    }
-            };
-            // crystal l's rows without the reaction (diffusion_rows in Python): storage plus the net outward
-            // diffusive flux of each control volume, and the tridiagonal dR/ds
-            auto xtal_rows = [&](int l, double dtt, const std::vector<double>& xcold, std::vector<double>& Rc,
-                                 std::vector<double>& Bc, std::vector<double>& Dq, std::vector<double>& Aq) {
-                std::vector<double> th(nc), dth(nc), gx(nc - 1), Jf(nc - 1);
-                const double csm = m.cs_max();
-                const std::size_t o = static_cast<std::size_t>(l) * nc;
-                for (int q = 0; q < nc; ++q) {
-                    th[q] = sigm(xc[o + q]);
-                    dth[q] = th[q] * sigm(-xc[o + q]);
-                    Rc[q] = csm * m.xtal_V[q] * (th[q] - sigm(xcold[o + q])) / dtt;
-                    Bc[q] = csm * m.xtal_V[q] * dth[q] / dtt;
-                }
-                for (int q = 0; q < nc - 1; ++q) {
-                    gx[q] = p.D_c * csm * m.xtal_A[q] / m.xtal_h;
-                    Jf[q] = -gx[q] * (th[q + 1] - th[q]);
-                }
-                std::fill(Dq.begin(), Dq.end(), 0.0);
-                std::fill(Aq.begin(), Aq.end(), 0.0);
-                for (int q = 0; q < nc - 1; ++q) {
-                    Rc[q] = Rc[q] + Jf[q];
-                    Bc[q] = Bc[q] + gx[q] * dth[q];
-                    Dq[q] = -gx[q] * dth[q + 1];
-                }
-                for (int q = 1; q < nc; ++q) {
-                    Rc[q] = Rc[q] - Jf[q - 1];
-                    Bc[q] = Bc[q] + gx[q - 1] * dth[q];
-                    Aq[q] = -gx[q - 1] * dth[q - 1];
-                }
-            };
-            // one backward-Euler step with crystals, solved by the condensed Newton iteration (see
-            // CrystalModel.newton_step in Python and xtal_newton in the Fortran program)
-            auto xtal_newton = [&](double h) {
-                const std::size_t ntot = static_cast<std::size_t>(nc) * m.nl;
-                const std::vector<double> c_old = c, xc_old = xc;
-                const double sgn[3] = {-1.0 / p.F, 1.0, -1.0};  // reaction sign in rows IC, IP1, IP2
-                std::vector<double> gcpl(3 * static_cast<std::size_t>(m.nl)), Jce(gcpl.size());
-                std::vector<double> Rc(nc), Bc(nc), Dq(nc), Aq(nc), A1(ntot), B1(ntot), D1(ntot), dxc(ntot);
-                std::vector<std::vector<double>> rhs(4, std::vector<double>(ntot)), sol(4);
-                double prev = std::numeric_limits<double>::infinity();
-                for (int k = 0; k < p.newton_max_iter; ++k) {
-                    m.log_assemble(c, c_old, h, m.i_app, A, B, Dm, G);
-                    for (auto& r : rhs) std::fill(r.begin(), r.end(), 0.0);
-                    for (int l = 1; l <= m.nl; ++l) {
-                        const int j = m.s + l;
-                        double y[NV], i, di[NV];
-                        for (int v = 0; v < NV; ++v) y[v] = c[static_cast<std::size_t>(j) * NV + v];
-                        y[ICS] = xc[static_cast<std::size_t>(l - 1) * nc + nc - 1];
-                        m.log_rate(y, i, di);
-                        const double w = m.a_x * m.dx[j];
-                        for (int fl = 0; fl < 3; ++fl) {
-                            G[static_cast<std::size_t>(j) * NV + fl] = G[static_cast<std::size_t>(j) * NV + fl] - (w * i) * sgn[fl];
-                            for (int v = 0; v < 3; ++v) {
-                                const std::size_t o = (static_cast<std::size_t>(j) * NV + fl) * NV + v;
-                                B[o] = B[o] + (w * sgn[fl]) * di[v];
-                            }
-                            gcpl[static_cast<std::size_t>(l - 1) * 3 + fl] = (w * di[ICS]) * sgn[fl];
-                            Jce[static_cast<std::size_t>(l - 1) * 3 + fl] = m.xtal_AR * di[fl] / p.F;
-                        }
-                        xtal_rows(l - 1, h, xc_old, Rc, Bc, Dq, Aq);
-                        Rc[nc - 1] = Rc[nc - 1] + m.xtal_AR * i / p.F;
-                        Bc[nc - 1] = Bc[nc - 1] + m.xtal_AR * di[ICS] / p.F;
-                        for (int q = 0; q < nc; ++q) {
-                            double sc = std::abs(Bc[q]);
-                            if (sc == 0.0) sc = 1.0;
-                            const std::size_t o = static_cast<std::size_t>(l - 1) * nc + q;
-                            A1[o] = Aq[q] / sc;
-                            B1[o] = Bc[q] / sc;
-                            D1[o] = Dq[q] / sc;
-                            rhs[0][o] = -Rc[q] / sc;
-                            if (q == nc - 1)
-                                for (int kk = 1; kk <= 3; ++kk) rhs[kk][o] = -Jce[static_cast<std::size_t>(l - 1) * 3 + kk - 1] / sc;
-                        }
-                    }
-                    bool good = true;
-                    for (int kk = 0; kk <= 3 && good; ++kk)
-                        good = band::solve(1, static_cast<int>(ntot), A1, B1, D1, rhs[kk], sol[kk], band::Pivot::partial);
-                    if (!good) break;
-                    // condense the crystals into the electrode's diagonal blocks
-                    for (int l = 1; l <= m.nl; ++l) {
-                        const int j = m.s + l;
-                        const std::size_t last = static_cast<std::size_t>(l) * nc - 1;
-                        for (int fl = 0; fl < 3; ++fl) {
-                            const double gc = gcpl[static_cast<std::size_t>(l - 1) * 3 + fl];
-                            for (int kk = 0; kk < 3; ++kk) {
-                                const std::size_t o = (static_cast<std::size_t>(j) * NV + fl) * NV + kk;
-                                B[o] = B[o] + gc * sol[kk + 1][last];
-                            }
-                            G[static_cast<std::size_t>(j) * NV + fl] = G[static_cast<std::size_t>(j) * NV + fl] - gc * sol[0][last];
-                        }
-                    }
-                    equilibrate();
-                    if (!band::solve(NV, nj, A, B, Dm, G, dc, band::Pivot::partial)) break;
-                    for (int l = 1; l <= m.nl; ++l) {
-                        const std::size_t j = static_cast<std::size_t>(m.s + l) * NV;
-                        for (int q = 0; q < nc; ++q) {
-                            const std::size_t o = static_cast<std::size_t>(l - 1) * nc + q;
-                            dxc[o] = sol[0][o] + sol[1][o] * dc[j + 0] + sol[2][o] * dc[j + 1] + sol[3][o] * dc[j + 2];
-                        }
-                    }
-                    double lam = lbounded(dc), mx = 0.0;
-                    for (double v : dxc) mx = std::max(mx, std::abs(v));
-                    if (mx > 2.0) lam = std::min(lam, 2.0 / mx);
-                    // divergence is judged on the damped electrode update: near theta = 0 or 1 a linearized
-                    // log-odds update of the crystals is legitimately huge, and through the condensation it
-                    // also inflates the undamped electrode update; the step limit scales both down
-                    double raw = 0.0;
-                    for (double v : dc) raw = std::max(raw, std::abs(v));
-                    raw = lam * raw;
-                    for (std::size_t q = 0; q < c.size(); ++q) c[q] = c[q] + lam * dc[q];
-                    for (std::size_t q = 0; q < ntot; ++q) xc[q] = xc[q] + lam * dxc[q];
-                    double upd = 0.0;
-                    for (std::size_t q = 0; q < c.size(); q += NV)
-                        upd = std::max({upd, std::exp(c[q + IC]) * std::abs(dc[q + IC]), std::abs(dc[q + IP1]), std::abs(dc[q + IP2])});
-                    for (std::size_t q = 0; q < ntot; ++q) {
-                        const double th = sigm(xc[q]);
-                        upd = std::max(upd, th * sigm(-xc[q]) * std::abs(dxc[q]));
-                    }
-                    if (!std::isfinite(raw) || raw > 1.0e3) break;
-                    if (lam == 1.0 && converged(upd, prev, p.newton_tol)) return true;
-                    prev = upd;
-                }
-                c = c_old;
-                xc = xc_old;
-                return false;
-            };
-            // one backward-Euler step of length h at the current m.i_app, solved with Newton (log variables)
-            auto newton_step = [&](double h) {
-                if (m.crystal) return xtal_newton(h);
-                if (m.agglom) return agg->newton(c, xc, h, A, B, Dm, G);
-                const std::vector<double> c_old = c;
-                double prev = std::numeric_limits<double>::infinity();
-                for (int k = 0; k < p.newton_max_iter; ++k) {
-                    m.log_assemble(c, c_old, h, m.i_app, A, B, Dm, G);
-                    equilibrate();
-                    if (!band::solve(NV, nj, A, B, Dm, G, dc, band::Pivot::partial)) break;
-                    const double lam = lbounded(dc);
-                    double raw = 0.0;
-                    for (double v : dc) raw = std::max(raw, std::abs(v));
-                    for (std::size_t q = 0; q < c.size(); ++q) c[q] = c[q] + lam * dc[q];
-                    const double upd = phys_update(c, dc);
-                    if (!std::isfinite(raw) || raw > 1.0e3) break;
-                    if (lam == 1.0 && converged(upd, prev, p.newton_tol)) return true;
-                    prev = upd;
-                }
-                c = c_old;
-                return false;
-            };
-            // advance by dt; with check, locate a voltage-cutoff crossing to within 0.1 mV
-            auto advance = [&](double dtt, double& t_done, bool& stopped, bool check, double vlo, double vhi) {
-                const double min_dt = 1.0e-10, event_dv = 1.0e-4, event_min_dt = 1.0e-12;
-                const int max_failures = 200;  // Newton failures allowed within one step
-                int failures = 0;
-                double hh = dtt;
-                t_done = 0.0;
-                stopped = false;
-                while (t_done < dtt) {
-                    hh = std::min(hh, dtt - t_done);
-                    const std::vector<double> c_save = c, xc_save = xc;
-                    if (!newton_step(hh)) {
-                        if (hh / 2 < min_dt || ++failures >= max_failures) {
-                            c = c_save;  // give up: keep the last converged sub-step (t_done advanced to it)
-                            xc = xc_save;
-                            return false;
-                        }
-                        hh = hh / 2;
-                        continue;
-                    }
-                    if (check) {
-                        // a discharge ends at vlo, a charge at vhi (the other bound is not its cutoff)
-                        const double vv = cell_voltage();
-                        const double mg = m.i_app > 0 ? vv - vlo : m.i_app < 0 ? vhi - vv : std::min(vv - vlo, vhi - vv);
-                        if (mg < 0.0) {
-                            if (mg < -event_dv && hh / 2 >= event_min_dt) { c = c_save; xc = xc_save; hh = hh / 2; continue; }
-                            t_done = t_done + hh;
-                            stopped = true;
-                            return true;
-                        }
-                    }
-                    t_done = t_done + hh;
-                    hh = 2.0 * hh;  // grow back after a success (up to dt, by the min above)
-                }
-                return true;
-            };
-            // the physical limit the state has reached, reported as the exit reason when a step cannot be
-            // solved: electrolyte below 1e-3*c_bulk anywhere, or particles within 1e-3 of full or empty
-            auto limit_reason = [&]() -> std::string {
-                double cmin = std::numeric_limits<double>::infinity(), thmin = cmin, thmax = -cmin;
-                for (int j = 0; j < nj; ++j) cmin = std::min(cmin, p.c_bulk * std::exp(c[j * NV + IC]));
-                if (m.crystal) {  // the crystal surfaces, where the reaction is
-                    for (int l = 0; l < m.nl; ++l) {
-                        thmin = std::min(thmin, sigm(xc[static_cast<std::size_t>(l) * nc + nc - 1]));
-                        thmax = std::max(thmax, sigm(xc[static_cast<std::size_t>(l) * nc + nc - 1]));
-                    }
-                } else if (m.agglom) {  // the agglomerates' pores and crystals
-                    for (std::size_t q = 0; q < xc.size(); q += NV) {
-                        cmin = std::min(cmin, p.c_bulk * std::exp(xc[q + IC]));
-                        thmin = std::min(thmin, sigm(xc[q + ICS]));
-                        thmax = std::max(thmax, sigm(xc[q + ICS]));
-                    }
-                } else {
-                    for (int j = m.s; j < nj; ++j) {
-                        thmin = std::min(thmin, sigm(c[j * NV + ICS]));
-                        thmax = std::max(thmax, sigm(c[j * NV + ICS]));
-                    }
-                }
-                if (cmin < 1.0e-3 * p.c_bulk) return "electrolyte_depleted";
-                if (thmax > 1.0 - 1.0e-3) return "particles_full";
-                if (thmin < 1.0e-3) return "particles_empty";
-                return "solver_fail";
-            };
-            // one constant-voltage time step: find I with V(I) = V_set (see simulate.cv_step in Python)
-            auto cv_step = [&](double h, double V_set, double& I) {
-                const double tol = 1.0e-9, inf = std::numeric_limits<double>::infinity();
-                const std::vector<double> c_start = c, xc_start = xc;
-                auto f = [&](double Itry, bool& good) {
-                    c = c_start;
-                    xc = xc_start;
-                    m.i_app = Itry;
-                    good = newton_step(h);
-                    if (!good) return Itry < 0 ? inf : -inf;
-                    return cell_voltage() - V_set;
-                };
-                bool good;
-                double fI = f(I, good);
-                if (good && std::abs(fI) <= tol) return true;
-                double grow = std::max(std::abs(I), 1.0e-2 * m.i_1C), a = 0, b = 0, fa = 0, fb = 0;
-                bool have_a = false, have_b = false;
-                for (int it = 0; it < 60; ++it) {
-                    if (fI > 0) {
-                        a = I; fa = fI; have_a = true;
-                        if (have_b) break;
-                        I = I < 0 ? 0.0 : I + grow;
-                    } else {
-                        b = I; fb = fI; have_b = true;
-                        if (have_a) break;
-                        I = I > 0 ? 0.0 : I - grow;
-                    }
-                    grow *= 2.0;
-                    fI = f(I, good);
-                    if (good && std::abs(fI) <= tol) return true;
-                }
-                if (!(have_a && have_b)) { c = c_start; xc = xc_start; return false; }
-                int side = 0;
-                for (int it = 0; it < 200; ++it) {
-                    if (std::isfinite(fa) && std::isfinite(fb)) {
-                        I = (a * fb - b * fa) / (fb - fa);
-                        if (!(a < I && I < b)) I = 0.5 * (a + b);
-                    } else {
-                        I = 0.5 * (a + b);
-                    }
-                    fI = f(I, good);
-                    if (std::abs(fI) <= tol || (b - a) <= 1.0e-14 * m.i_1C) {
-                        // a collapsed bracket can sit on the edge of the currents for which a step converges,
-                        // next to a state far from V_set: accept only a state on the set voltage
-                        const bool accept = good && std::abs(fI) <= 1.0e-6;
-                        if (!accept) { c = c_start; xc = xc_start; }
-                        return accept;
-                    }
-                    if (fI > 0) {
-                        a = I; fa = fI;
-                        if (side == 1 && std::isfinite(fb)) fb *= 0.5;
-                        side = 1;
-                    } else {
-                        b = I; fb = fI;
-                        if (side == -1 && std::isfinite(fa)) fa *= 0.5;
-                        side = -1;
-                    }
-                }
-                c = c_start;
-                xc = xc_start;
-                return false;
-            };
-            // a constant-voltage sub-step: cv_step over h, halved (down to 1e-10 s) while no current holds V_set
-            // for that long; on failure c, xc and I are as on entry and h_done = 0
-            auto cv_advance = [&](double h, double V_set, double& I, double& h_done) {
-                const double I_guess = I;
-                const std::vector<double> c_begin = c, xc_begin = xc;
-                h_done = h;
-                while (true) {
-                    c = c_begin;
-                    xc = xc_begin;
-                    I = I_guess;
-                    if (cv_step(h_done, V_set, I)) return true;
-                    if (h_done / 2 < 1.0e-10) break;
-                    h_done = h_done / 2;
-                }
-                c = c_begin;
-                xc = xc_begin;
-                I = I_guess;
-                h_done = 0.0;
-                return false;
-            };
-
-            // adaptive steps (see driver.py): backward Euler's local error, h/(h + hp) times the weighted RMS of the
-            // new state less the linear predictor through the two states before it; weights atol + rtol*|x|
-            const bool adaptive = p.dt_mode == "adaptive";
-            const double h_max = p.dt_max > 0.0 ? p.dt_max : p.write_interval;
-            auto local_error = [&](const std::vector<double>& c0, const std::vector<double>& xc0,
-                                   const std::vector<double>& cp, const std::vector<double>& xcp, double h, double hp) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < c.size(); ++i) {
-                    const double pred = c0[i] + (h / hp) * (c0[i] - cp[i]);
-                    const double e = (c[i] - pred) / (p.atol + p.rtol * std::abs(c[i]));
-                    s = s + e * e;
-                }
-                for (std::size_t i = 0; i < xc.size(); ++i) {
-                    const double pred = xc0[i] + (h / hp) * (xc0[i] - xcp[i]);
-                    const double e = (xc[i] - pred) / (p.atol + p.rtol * std::abs(xc[i]));
-                    s = s + e * e;
-                }
-                return h / (h + hp) * std::sqrt(s / static_cast<double>(c.size() + xc.size()));
-            };
-
-            double I_restart = 0.0;
-            if (!p.restart_read.empty())
-                read_restart(p.restart_read, p.particle_model, c, nj, xc, m.nl, t, mAhg, I_restart);
-            double I = steps[0].kind == Kind::cc ? steps[0].C * m.i_1C : 0.0;
-            m.i_app = I;
-            write_row(true, 1);
-            if (!p.restart_read.empty() && steps[0].kind == Kind::cv) I = I_restart;  // as after the run it came from
-            double last_write = t;
-            std::string reason;
-            int n_done = 0;
-            bool finished = true;
-            for (std::size_t k = 0; k < steps.size() && finished; ++k) {
-                const Step& st = steps[k];
-                const int step_no = static_cast<int>(k) + 1;
-                double t_step = 0.0;
-                if (st.kind == Kind::cc) I = st.C * m.i_1C;
-                else if (st.kind == Kind::rest) I = 0.0;
-                double h_next = dt, hp = 0.0;
-                bool have_prev = false;
-                std::vector<double> c0, xc0, cp, xcp;
-                while (true) {
-                    double h = st.t < 0 ? dt : std::min(dt, st.t - t_step);
-                    bool clipped = false;
-                    const double I_start = I;
-                    if (adaptive) {
-                        h = std::min(std::min(h_next, h_max), last_write + p.write_interval - t);
-                        if (st.t >= 0) h = std::min(h, st.t - t_step);
-                        clipped = h < h_next;
-                        c0 = c;
-                        xc0 = xc;
-                    }
-                    double h_done = 0.0;
-                    bool stopped = false, ok;
-                    std::string why;
-                    if (st.kind == Kind::cv) {
-                        ok = cv_advance(h, st.V, I, h_done);
-                        stopped = st.Imin >= 0 && std::abs(I) <= st.Imin * m.i_1C;
-                        why = "current_limit";
-                    } else {
-                        m.i_app = I;
-                        ok = advance(h, h_done, stopped, st.kind == Kind::cc, st.Vmin, st.Vmax);
-                        why = stopped && cell_voltage() <= st.Vmin ? "cutoff_low" : "cutoff_high";
-                    }
-                    m.i_app = I;
-                    if (!ok) {
-                        // keep the sub-steps completed before the failure: the limit is judged where it was reached
-                        if (st.kind != Kind::cv && h_done > 0.0) {
-                            mAhg = mAhg + 1000.0 * (I / m.mass_area) * h_done / 3600.0;
-                            t = t + h_done;
-                            ++n_done;
-                        }
-                        write_row(false, step_no); exit_reason = limit_reason(); finished = false; break;
-                    }
-                    if (adaptive && !stopped) {
-                        double fac = 2.0;
-                        if (have_prev) {
-                            const double err = local_error(c0, xc0, cp, xcp, h_done, hp);
-                            if (err != 0.0) fac = std::min(2.0, std::max(0.2, 0.9 / std::sqrt(err)));
-                            if (err > 1.0 && h_done > p.dt_min) {
-                                h_next = std::max(p.dt_min, h_done * fac);   // redo the step, shorter
-                                c = c0;
-                                xc = xc0;
-                                I = I_start;
-                                m.i_app = I;
-                                continue;
-                            }
-                        }
-                        cp = c0;
-                        xcp = xc0;
-                        hp = h_done;
-                        have_prev = true;
-                        if (!(clipped && fac >= 1.0)) h_next = std::max(p.dt_min, h_done * fac);
-                    }
-                    mAhg = mAhg + 1000.0 * (I / m.mass_area) * h_done / 3600.0;
-                    t = t + h_done;
-                    t_step = t_step + h_done;
-                    ++n_done;
-                    bool bad = false;
-                    for (double x : c) bad = bad || std::isnan(x);
-                    for (double x : xc) bad = bad || std::isnan(x);
-                    if (bad) { write_row(false, step_no); exit_reason = "nan"; finished = false; break; }
-                    if (stopped || (st.t >= 0 && t_step >= st.t * (1.0 - 1.0e-12))) {
-                        write_row(false, step_no);
-                        last_write = t;
-                        reason = stopped ? why : "duration";
-                        break;
-                    }
-                    if (t - last_write >= p.write_interval * (adaptive ? 1.0 - 1.0e-12 : 1.0)) {
-                        write_row(false, step_no);
-                        last_write = t;
-                    }
-                    if (t >= 99.0 * 3600.0) { write_row(false, step_no); exit_reason = "max_time"; finished = false; break; }
-                }
-            }
-            if (finished) exit_reason = steps.size() == 1 ? reason : "end_of_protocol";
-            nsolve = n_done;
-            if (pf) {                                   // the last row's profile, if not already written
-                if (last_prof != n_rows - 1) write_profile();
-                std::fclose(pf);
-            }
-            if (m.tabulated && c_top > m.table.top)
-                std::fprintf(stderr, "warning: the electrolyte concentration reached %.3E mol/cm3, above the last row of "
-                             "%s (%.3E): its last values were used there\n", c_top, p.electrolyte_file.c_str(), m.table.top);
-            if (!p.restart_write.empty())
-                write_restart(p.restart_write, p.particle_model, t, mAhg, m.i_app, c, nj, xc, m.nl);
-        }
+        const RunEnd end = m.faithful ? run_faithful(m, out) : run_corrected(m, steps, out);
         std::fclose(out);
+
         std::printf("%s run, C-rate %.17g: exit %s after %d steps; wrote %s\n", p.mode.c_str(), p.C_rate,
-                    exit_reason.c_str(), nsolve, p.file.c_str());
+                    end.reason.c_str(), end.steps, p.file.c_str());
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
