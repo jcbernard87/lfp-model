@@ -7,6 +7,7 @@ float32 before being used in double-precision arithmetic (deviation D-4).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields, replace
 
 import numpy as np
@@ -20,6 +21,32 @@ CRYSTAL_SHAPES = {"slab": 0, "cylinder": 1, "sphere": 2}   # k: face area ~ r**k
 def f32(x: float) -> float:
     """Round to the nearest single-precision value, returned as a Python float."""
     return float(np.float32(x))
+
+
+def check_values(p, *, positive=(), not_negative=(), fraction=(), at_least=()):
+    """The named parameters are finite and in range; fraction: above 0, below 1; at_least: (name, smallest)."""
+    for f in fields(p):
+        x = getattr(p, f.name)
+        if isinstance(x, float) and not math.isfinite(x):
+            raise ValueError(f"{f.name} must be finite, got {x}")
+    for names, ok, rule in ((positive, lambda x: x > 0, "positive"), (not_negative, lambda x: x >= 0, "0 or more"),
+                            (fraction, lambda x: 0 < x < 1, "between 0 and 1")):
+        for name in names:
+            if not ok(getattr(p, name)):
+                raise ValueError(f"{name} must be {rule}, got {getattr(p, name)}")
+    for name, smallest in at_least:
+        if getattr(p, name) < smallest:
+            raise ValueError(f"{name} must be at least {smallest}, got {getattr(p, name)}")
+
+
+def check_limits(p):
+    """The limits and tolerances fit together."""
+    if p.V_min >= p.V_max:
+        raise ValueError(f"V_min must be below V_max, got {p.V_min} and {p.V_max}")
+    if p.rtol == 0 and p.atol == 0:
+        raise ValueError("rtol and atol must not both be 0")
+    if p.dt_min > (p.dt_max or p.write_interval):
+        raise ValueError(f"dt_min must be at most dt_max (write_interval if that is 0), got {p.dt_min}")
 
 
 @dataclass(frozen=True)
@@ -101,14 +128,32 @@ class Params:
     mode: str = "faithful"
 
     def __post_init__(self):
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise ValueError for values no run can use. The Fortran and C++ programs make the same checks."""
+        check_values(
+            self,
+            positive=("L_cath_um", "L_sep", "tau_sep", "D", "c_bulk", "z_plus", "sigma", "M", "rho", "Q_th", "R_p",
+                      "k_rxn", "alpha_a", "alpha_c", "D_c", "R_agg", "k_Li", "c_Li_ref", "R", "T", "F", "cs_init",
+                      "t_max", "fd_step", "newton_tol", "dt_min", "write_interval"),
+            not_negative=("rtol", "atol", "dt_max", "kappa_bg"),
+            fraction=("eps", "t_plus", "eps_agg"),
+            at_least=(("sep_node", 3), ("n_steps", 1), ("newton_max_iter", 1), ("cycles", 1), ("profile_every", 0)))
+        for name in ("eps_sep", "eps_AM", "f_AM"):
+            if not 0 < getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be above 0 and at most 1, got {getattr(self, name)}")
+        if self.z_minus >= 0:
+            raise ValueError(f"z_minus must be negative, got {self.z_minus}")
+        if self.nj - self.sep_node < 3:
+            raise ValueError(f"nj - sep_node must be at least 3, got {self.nj - self.sep_node}")
+        check_limits(self)
         if (self.restart_read or self.restart_write) and self.mode != "corrected":
             raise ValueError("restart files need mode='corrected'")
         if (self.columns or self.profile_file) and self.mode != "corrected":
             raise ValueError("columns and profiles need mode='corrected'")
         if self.electrolyte_file and self.mode != "corrected":
             raise ValueError("electrolyte_file needs mode='corrected'")
-        if self.profile_every < 0:
-            raise ValueError(f"profile_every must be at least 0, got {self.profile_every}")
         if self.dt_mode not in DT_MODES:
             raise ValueError(f"dt_mode must be one of {DT_MODES}, got {self.dt_mode!r}")
         if self.dt_mode == "adaptive" and self.mode != "corrected":

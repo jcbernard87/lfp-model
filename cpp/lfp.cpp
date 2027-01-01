@@ -371,6 +371,38 @@ Params read_input(const std::string& path) {
     return p;
 }
 
+// Values no run can use are an error, as in the Python package (Params.validate).
+void validate(const Params& p) {
+    auto need = [](bool ok, const std::string& msg) { if (!ok) throw std::runtime_error(msg); };
+    using Values = std::vector<std::pair<std::string, double>>;
+    for (const auto& [name, x] : Values{
+         {"L_cath_um", p.L_cath_um}, {"L_sep", p.L_sep}, {"tau_sep", p.tau_sep}, {"D", p.D}, {"c_bulk", p.c_bulk},
+         {"z_plus", p.z_plus}, {"sigma", p.sigma}, {"M", p.M}, {"rho", p.rho}, {"Q_th", p.Q_th}, {"R_p", p.R_p},
+         {"alpha_a", p.alpha_a}, {"alpha_c", p.alpha_c}, {"D_c", p.D_c}, {"R_agg", p.R_agg}, {"k_Li", p.k_Li},
+         {"c_Li_ref", p.c_Li_ref}, {"R", p.R}, {"T", p.T}, {"F", p.F}, {"cs_init", p.cs_init}, {"t_max", p.t_max},
+         {"fd_step", p.fd_step}, {"newton_tol", p.newton_tol}, {"dt_min", p.dt_min},
+         {"write_interval", p.write_interval}})
+        need(x > 0.0, name + " must be positive");
+    for (const auto& [name, x] : Values{
+         {"rtol", p.rtol}, {"atol", p.atol}, {"dt_max", p.dt_max}, {"kappa_bg", p.kappa_bg}})
+        need(x >= 0.0, name + " must be 0 or more");
+    for (const auto& [name, x] : Values{{"eps", p.eps}, {"t_plus", p.t_plus}, {"eps_agg", p.eps_agg}})
+        need(x > 0.0 && x < 1.0, name + " must be between 0 and 1");
+    for (const auto& [name, x] : Values{{"eps_sep", p.eps_sep}, {"eps_AM", p.eps_AM}, {"f_AM", p.f_AM}})
+        need(x > 0.0 && x <= 1.0, name + " must be above 0 and at most 1");
+    need(p.sep_node >= 3, "sep_node must be at least 3, got " + std::to_string(p.sep_node));
+    need(p.n_steps >= 1, "n_steps must be at least 1, got " + std::to_string(p.n_steps));
+    need(p.newton_max_iter >= 1, "newton_max_iter must be at least 1, got " + std::to_string(p.newton_max_iter));
+    need(p.cycles >= 1, "cycles must be at least 1, got " + std::to_string(p.cycles));
+    need(p.profile_every >= 0, "profile_every must be at least 0, got " + std::to_string(p.profile_every));
+    need(p.k_rxn > 0.0 || p.k_rxn == -1.0, "k_rxn must be positive");  // -1: not given
+    need(p.z_minus < 0.0, "z_minus must be negative");
+    need(p.nj - p.sep_node >= 3, "nj - sep_node must be at least 3");
+    need(p.V_min < p.V_max, "V_min must be below V_max");
+    need(p.rtol > 0.0 || p.atol > 0.0, "rtol and atol must not both be 0");
+    need(p.dt_min <= (p.dt_max > 0.0 ? p.dt_max : p.write_interval), "dt_min must be at most dt_max (write_interval if that is 0)");
+}
+
 // ============================== electrolyte table (docs/model.md section 14) ==============================
 // D [cm2/s], kappa/c, t+ and chi = 1 + dln f/dln c as PCHIP interpolants in ln c, held constant outside the rows.
 struct Table {
@@ -517,7 +549,7 @@ std::vector<Step> parse_protocol(const std::string& text, double C_rate, double 
         steps.push_back(st);
     }
     std::vector<Step> all;
-    for (int k = 0; k < std::max(1, cycles); ++k) all.insert(all.end(), steps.begin(), steps.end());
+    for (int k = 0; k < cycles; ++k) all.insert(all.end(), steps.begin(), steps.end());
     return all;
 }
 using Mat = double[NV][NV];
@@ -556,8 +588,6 @@ struct Model {
         if (faithful && (!p.columns.empty() || !p.profile_file.empty()))
             throw std::runtime_error("columns and profiles need mode='corrected'");
         if (faithful && !p.electrolyte_file.empty()) throw std::runtime_error("electrolyte_file needs mode='corrected'");
-        if (p.profile_every < 0)
-            throw std::runtime_error("profile_every must be at least 0, got " + std::to_string(p.profile_every));
         if (faithful) {  // single-precision literals of the original (D-4)
             p.R = r32(p.R); p.c_bulk = r32(p.c_bulk); p.Q_th = r32(p.Q_th); p.M = r32(p.M); p.rho = r32(p.rho);
             p.phi1_init = r32(p.phi1_init); p.eps_sep = r32(p.eps_sep); p.eps_AM = r32(p.eps_AM);
@@ -1297,7 +1327,9 @@ std::string fit(const std::string& s, int w) {  // Fortran A<w>: right-justify, 
 
 int main(int argc, char** argv) {
     try {
-        Model m(read_input(argc > 1 ? argv[1] : "lfp.nml"));
+        const Params input = read_input(argc > 1 ? argv[1] : "lfp.nml");
+        validate(input);
+        Model m(input);
         const Params& p = m.p;
         const int nj = p.nj;
         std::vector<Step> steps;
