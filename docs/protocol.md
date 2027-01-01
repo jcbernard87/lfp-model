@@ -38,6 +38,8 @@ A step with no possible end (for example `cv` with neither `t` nor `Imin`) is re
 
 ## Output
 
+Every output file (`file`, `profile_file`, `restart_write`) has its path relative to the folder the program is run in, in all three implementations.
+
 In corrected mode `Time_Voltage.txt` has the original seven columns plus:
 
 | Column | Header | Meaning |

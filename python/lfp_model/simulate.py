@@ -120,10 +120,15 @@ def _output_row(p: Params, state: str, t: float, c: np.ndarray, mAhg: float):
 
 
 def run(p: Params, *, backend: str = "fortran", pivot: Optional[str] = None, max_steps: Optional[int] = None) -> Result:
-    """Run the model: the original discharge in faithful mode, the protocol in corrected mode."""
+    """Run the model: the original discharge in faithful mode, the protocol in corrected mode.
+
+    pivot is for faithful mode (default 'legacy', as the original); corrected mode always pivots partially.
+    """
     if p.mode == "faithful":
         return _run_faithful(p, backend=backend, pivot=pivot or "legacy", max_steps=max_steps)
-    return _run_protocol(p, backend=backend, pivot=pivot or "partial", max_steps=max_steps)
+    if pivot is not None:
+        raise ValueError("pivot needs mode='faithful': corrected mode always uses partial pivoting")
+    return _run_protocol(p, backend=backend, max_steps=max_steps)
 
 
 def _run_faithful(p: Params, *, backend: str, pivot: str, max_steps: Optional[int]) -> Result:
@@ -378,7 +383,7 @@ class Stepper:
         return limit_reason(float(self.model.conc(x).min()), self.p.c_bulk, float(th.min()), float(th.max()))
 
 
-def _run_protocol(p: Params, *, backend: str, pivot: str, max_steps: Optional[int]) -> Result:
+def _run_protocol(p: Params, *, backend: str, max_steps: Optional[int]) -> Result:
     from . import restart
     stepper = Stepper(p, backend=backend)
     start = None

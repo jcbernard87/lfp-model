@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Fix (Python):** a run stopped by `max_steps` ends with a row of its last state, like every other exit. Before, the last steps since the last row were missing, and the final profile belonged to no row.
+- **`pivot` (Python):** `run(p, pivot=...)` is an error in corrected mode, which always uses partial pivoting and ignored it.
+- **Default input in the package (Python):** `python -m lfp_model` without an input file works from an installed package too; before, only from a source checkout.
 - **Checked parameters** (all three implementations): values no run can use are an error with the parameter's name, when a `Params` is built in Python and before the run starts in the Fortran and C++ programs. Before, a porosity above 1, `write_interval = 0` or `n_steps = 0` ran to meaningless numbers or stopped later with an unrelated message. `cycles` below 1 ran one cycle; it is an error now. Valid inputs give the same output.
 - **Strict input files** (all three implementations): a typing mistake in the input file is now an error. Before, an integer setting with a fraction was cut (`nj = 50.7` ran with 50; Fortran rejected it), a group without its closing `/` was skipped and left its settings at their defaults, and extra values, repeated names, NaN and infinity were accepted. Text outside the groups, and repeated keys and NaN in `steps`, are errors too. Files that the three programs read alike are read as before.
 - **Fix (Python, faithful mode):** a charge (negative `C_rate`) or zero current stopped with "math domain error" on the first output row. Like the Fortran and C++ programs, Python now writes what the original's formula gives: NaN voltages on charge and infinite ones at zero current (D-12).
