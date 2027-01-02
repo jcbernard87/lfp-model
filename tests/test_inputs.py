@@ -94,9 +94,9 @@ def test_programs_reject_bad_input(text, msg, fortran_exe, cpp_exe, tmp_path):
 @pytest.mark.parametrize("steps,msg", BAD_STEPS)
 def test_python_rejects_bad_protocols(steps, msg):
     from lfp_model.params import Params
-    from lfp_model.protocol import parse
+    from lfp_model.simulate import run
     with pytest.raises(ValueError, match=msg):
-        parse(steps, Params(mode="corrected"))
+        run(Params(mode="corrected", steps=steps))
 
 
 @pytest.mark.parametrize("steps,msg", BAD_STEPS)

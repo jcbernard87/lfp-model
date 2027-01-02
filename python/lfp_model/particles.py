@@ -10,8 +10,8 @@ import math
 import numpy as np
 
 import bandsolver
+from bandsolver.cell.driver import SolverFailure
 
-from .driver import SolverFailure
 from .logcore import DIVERGED, U, bounded, converged, equilibrate, physical_update
 
 SOLVER_ERRORS = (bandsolver.NonFiniteError, bandsolver.SingularBlockError)

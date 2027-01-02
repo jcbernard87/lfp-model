@@ -22,11 +22,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from bandsolver.cell.driver import limit_reason
+from bandsolver.cell.mesh import make_mesh
+
 from . import kinetics
-from .driver import limit_reason
 from .electrolyte import make_transport
 from .logcore import N, P1, P2, S, U, Electrode, LogKinetics, logit, physical_update, sigmoid
-from .model import make_mesh
 from .params import Params
 from .particles import CondensedModel
 
