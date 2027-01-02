@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **bandsolver 0.2.0** (CMake fetch, CI, README): the library's results are bit-identical to 0.1.3, so the output is unchanged.
 - **Unused code removed (internal):** the corrected model in concentration form, which no run used since the log variables, is gone from all three languages, with `kinetics.reaction_derivatives_analytic`, `exchange_current_and_slope` and `ocp_slope` in Python. `model.Assembler` accepts faithful mode only. Output is unchanged.
 - **Embedded solver checked against bandsolver:** a test compares the C++ program's own copy of the BAND solver with the library (v0.1.3) on 1,600 random systems, singular ones included. They agree exactly.
 - **Shorter routines in the Fortran and C++ programs (internal):** each is still one program with the same output. The C++ `main` of over 700 lines is now a cell, an output and a protocol driver; the Fortran program is split the same way.
