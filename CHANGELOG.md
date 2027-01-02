@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **bandsolver 0.2.0** (CMake fetch, CI, README): the library's results are bit-identical to 0.1.3, so the output is unchanged.
+- **Shared code moved to bandsolver (Python, internal):** the protocol driver, the protocol and input-file readers, restart files, output and the mesh come from `bandsolver.cell`, which nmc111-model and znmno2-model use too. The modules `driver`, `protocol`, `restart` and `output` are gone. The Python package needs bandsolver 0.2.0 or newer. Output files are unchanged, byte for byte.
 - **Unused code removed (internal):** the corrected model in concentration form, which no run used since the log variables, is gone from all three languages, with `kinetics.reaction_derivatives_analytic`, `exchange_current_and_slope` and `ocp_slope` in Python. `model.Assembler` accepts faithful mode only. Output is unchanged.
 - **Embedded solver checked against bandsolver:** a test compares the C++ program's own copy of the BAND solver with the library (v0.1.3) on 1,600 random systems, singular ones included. They agree exactly.
 - **Shorter routines in the Fortran and C++ programs (internal):** each is still one program with the same output. The C++ `main` of over 700 lines is now a cell, an output and a protocol driver; the Fortran program is split the same way.

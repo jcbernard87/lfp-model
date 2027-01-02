@@ -4,29 +4,10 @@ import pytest
 
 from lfp_model import kinetics
 from lfp_model.params import Params
-from lfp_model.protocol import Step, parse
 from lfp_model.logmodel import LogModel
 from lfp_model.simulate import run
 
 CYCLE = "cc C=2 Vmin=2.5; rest t=600; cc C=-1 Vmax=4.0; cv V=4.0 Imin=0.05; rest t=600"
-
-
-def test_parse():
-    p = Params(mode="corrected", V_min=2.5, V_max=4.2)
-    steps = parse("cc C=1; rest t=60; CV v=4.0 imin=0.05; cc C=-0.5 Vmax=4.1 t=100", p)
-    assert steps == [
-        Step("cc", C=1.0, Vmin=2.5, Vmax=4.2),
-        Step("rest", t=60.0, Vmin=2.5, Vmax=4.2),
-        Step("cv", V=4.0, Imin=0.05, Vmin=2.5, Vmax=4.2),
-        Step("cc", C=-0.5, t=100.0, Vmin=2.5, Vmax=4.1),
-    ]
-    assert parse("", p) == [Step("cc", C=p.C_rate, Vmin=2.5, Vmax=4.2)]
-
-
-@pytest.mark.parametrize("bad", ["cx C=1", "cc", "cc C=1 V=3", "rest", "cv V=4", "cc C=1 t=-1", "cc C"])
-def test_parse_rejects(bad):
-    with pytest.raises(ValueError):
-        parse(bad, Params(mode="corrected"))
 
 
 @pytest.fixture(scope="module")

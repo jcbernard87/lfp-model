@@ -14,12 +14,12 @@ from typing import Optional, Union
 import numpy as np
 
 import bandsolver
+from bandsolver.cell import driver, output, protocol
 
 from . import kinetics
 from .crystal import CrystalState
 from .model import Assembler, C, CS, P1, P2
 from .params import Params, f32
-from .driver import run_protocol
 
 HEADER = ("State", "Time", "Voltage", "Equivalence", "Anode_Eta", "anode_exchange_c", "Edge_c0")
 UNITS = ("CDR", "hours", "Volts", "electron_equivs", "mV", "mA/cm2", "mol/cm3")
@@ -36,8 +36,8 @@ class Result:
     exit_reason: str = ""
     steps: int = 0
     final_state: Optional[Union[np.ndarray, CrystalState]] = None   # CrystalState with particle_model = 'crystal'
-    columns: str = ""                             # the time-series columns to write ('' = all; lfp_model.output)
-    profiles: list = field(default_factory=list)  # [(t [s], x [um], {variable: values})] (lfp_model.output)
+    columns: str = ""                             # the time-series columns to write ('' = all)
+    profiles: list = field(default_factory=list)  # [(t [s], x [um], {variable: values})] (bandsolver.cell.output)
     profile_vars: tuple = ()
 
     @property
@@ -46,7 +46,6 @@ class Result:
         return np.array([r[1:] for r in self.rows], dtype=float)
 
     def write(self, path) -> None:
-        from . import output
         n = len(self.rows[0]) if self.rows else len(HEADER)
         header = (HEADER + HEADER_EXTRA + HEADER_CRYSTAL)[:n]
         units = (UNITS + UNITS_EXTRA + UNITS_CRYSTAL)[:n]
@@ -56,10 +55,6 @@ class Result:
             keep = [0, 1] + [header.index(c) for c in chosen if c != "Time"]       # the state and time always
         with open(path, "w") as fh:
             output.write_table(fh, header, units, self.rows, keep)
-
-    def write_profiles(self, path) -> None:
-        from . import output
-        output.write_profiles(path, self.profile_vars, self.profiles)
 
 
 def initial_state(p: Params) -> np.ndarray:
@@ -216,9 +211,9 @@ def _row(p: Params, t: float, c: np.ndarray, mAhg: float, I: float, step: int):
             i0 * 1.0e3, c0, I * 1.0e3, step, float(u_li) * 1.0e3)
 
 
-class Stepper:
-    """The corrected model (log variables; uniform particles, crystals or agglomerates) as a stepper for
-    lfp_model.driver."""
+class Stepper(driver.Stepper):
+    """The corrected model (log variables; uniform particles, crystals or agglomerates) for bandsolver.cell.driver.
+    Currents are in A/cm2, and C-rates in the protocol."""
 
     def __init__(self, p: Params, *, backend: str):
         if p.particle_model == "crystal":
@@ -231,14 +226,16 @@ class Stepper:
             from .logmodel import LogModel
             self.model = LogModel(p)
         self.p, self.backend = p, backend
-        # profiles (lfp_model.output): written with every profile_every-th row, at the first row at or after each
-        # of profile_times, and with the last row
-        from . import output
-        self.profiles, self.n_rows, self.last_profiled = [], 0, -1
-        self.profile_times = output.times(p.profile_times) if p.profile_file else []
+        self.mass, self.i_scale = p.mass_area, p.i_1C
+        self.recorder = output.ProfileRecorder(p, ["c", "phi1", "phi2", *self.model.theta_names], self.profile)
         self.c_top = 0.0                         # the highest electrolyte concentration in the output rows
-        names = ["c", "phi1", "phi2", *self.model.theta_names]
-        self.profile_vars = output.choose(names, p.profile_vars, "profile variable") if p.profile_file else []
+
+    def steps(self):
+        p = self.p
+        return protocol.parse(p.steps, key="C", V_min=p.V_min, V_max=p.V_max, default=p.C_rate) * p.cycles
+
+    def current(self, rate):
+        return rate * self.p.i_1C
 
     def profile(self, c, I):
         """x [um] and the profile variables at every electrode node."""
@@ -261,20 +258,6 @@ class Stepper:
             vals["theta"] = th
         return m.mesh.x * 1.0e4, vals
 
-    def _record_profile(self, t, c, I):
-        if not self.p.profile_file:
-            return
-        i = self.n_rows
-        self.n_rows += 1
-        due = self.p.profile_every > 0 and i % self.p.profile_every == 0
-        while self.profile_times and t >= self.profile_times[0] * (1.0 - 1.0e-12):
-            self.profile_times.pop(0)
-            due = True
-        if due:
-            x, vals = self.profile(c, I)
-            self.profiles.append((t, x, {v: vals[v] for v in self.profile_vars}))
-            self.last_profiled = i
-
     def initial_state(self):
         return self.model.initial_state()
 
@@ -287,40 +270,31 @@ class Stepper:
     def finite(self, c):
         return self.model.is_finite(c)
 
-    def limit_reason(self, c):
+    def limit_reason(self, c, I):
         return self.model.limit_reason(c)
+
+    def restart_arrays(self, c):
+        return self.model.pack(c)
+
+    def restart_state(self, arrays):
+        return self.model.unpack(arrays)
 
     def voltage(self, c, I):
         return cell_voltage(self.p, self.model.electrode(c), I)
 
     def row(self, t, c, mAhg, I, k):
-        self._record_profile(t, c, I)
+        self.recorder.row(t, c, I)
         self.c_top = max(self.c_top, self.model.highest_conc(c))
         return _row(self.p, t, self.model.electrode(c), mAhg, I, k) + self.model.theta_columns(c)
 
 
 def _run_protocol(p: Params, *, backend: str, max_steps: Optional[int]) -> Result:
-    from . import restart
     stepper = Stepper(p, backend=backend)
-    model = stepper.model
-    start = None
-    if p.restart_read:
-        r = restart.read(p.restart_read, p.particle_model, {k: a.shape for k, a in model.pack(model.initial_state())})
-        start = (model.unpack(r["arrays"]), r["t"], r["mAhg"], r["I"])
-    res = run_protocol(stepper, max_steps=max_steps, result=Result(), start=start)
+    res = driver.run(stepper, program="lfp-model", model=p.particle_model, result=Result(), max_steps=max_steps)
     res.columns = p.columns
-    table = getattr(model.tr, "table", None)
+    table = getattr(stepper.model.tr, "table", None)
     if table is not None and stepper.c_top > table.c[-1]:
         warnings.warn(f"the electrolyte concentration reached {stepper.c_top:.3E} mol/cm3, above the last row of "
                       f"{p.electrolyte_file} ({table.c[-1]:.3E}): its last values were used there", stacklevel=2)
-    if p.profile_file:
-        if stepper.last_profiled != stepper.n_rows - 1:        # the last row's state
-            t, _, I = res.end
-            x, vals = stepper.profile(res.final_state, I)
-            stepper.profiles.append((t, x, {v: vals[v] for v in stepper.profile_vars}))
-        res.profiles, res.profile_vars = stepper.profiles, tuple(stepper.profile_vars)
-        res.write_profiles(p.profile_file)
-    if p.restart_write:
-        t, mAhg, I = res.end
-        restart.write(p.restart_write, p.particle_model, t, mAhg, I, model.pack(res.final_state))
+    stepper.recorder.finish(res, p.profile_file, lambda r: r.end[2])
     return res
